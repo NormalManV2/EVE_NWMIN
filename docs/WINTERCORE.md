@@ -136,3 +136,9 @@ All 42 workspace tests and 27 Java tests passed, including loopback desktop pair
 GitHub Actions verification and an isolated staging template are configured. Live staging, Actions execution, hosted performance, and rollback with the actual deployed Worker remain unverified. No remote deployment, migration, or push was made. [Findings register and evidence](production-readiness.md) · [Staging and deployment runbook](deployment.md)
 
 Next milestone is controlled staging deployment and operational acceptance testing, subject to explicit authorization. Centralized ESI Synchronization and Corporate Asset Integration follows acceptance.
+
+## Checkpoint 10 — staging preflight
+
+**Not ready for production release.** The reviewed GitHub merge `9f24009` passed CI and has the same source tree as local `61c7ecd`. Local verification passed 42 workspace tests, 27 Java tests with loopback pairing and both Wrangler dry runs. Read-only Cloudflare inspection identified the active production version and found no staging Worker or D1 database in the target account. The pinned SDE source files and generated SQL are hashed for the staging import.
+
+The approved staging D1 database was created. Staging Worker version `ced5f603-85cd-4b5a-94c8-4b78db5f97f2` was deployed and attached to `workspace-nwmin.normalplugins.com`. Public DNS and the HTTPS homepage were verified. Hosted identity, pairing, settlement, performance and recovery gates remain blocked. Staging migrations, SDE import and OAuth setup are pending. No production deployment or push was performed. [Staging acceptance and approval proposal](staging-acceptance.md)

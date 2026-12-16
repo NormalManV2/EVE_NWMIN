@@ -4,9 +4,16 @@ Use Java 21, the Gradle wrapper, Node.js 22.19 or later, and the Wrangler depend
 
 ## Staging setup
 
-1. After staging infrastructure is authorized, obtain a separate D1 database named `evenwmin-staging` and the Workers subdomain reserved for `evenwmin-workspace-staging`. Copy `workspace/wrangler.staging.example.jsonc` to the ignored `workspace/wrangler.staging.local.jsonc`. Fill in the actual staging UUID and HTTPS Workers origin. Compare the UUID against the Cloudflare dashboard and production configuration.
+1. Use the separate D1 database named `evenwmin-staging` with the ignored `workspace/wrangler.staging.local.jsonc`. Compare the staging UUID against the Cloudflare dashboard and production configuration. The proposed origin is `https://workspace-nwmin.normalplugins.com`, using a Cloudflare Worker Custom Domain. Attaching that domain creates a DNS record and certificate and requires explicit rollout authorization. [Cloudflare Worker Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
 2. Register a separate EVE web application with the exact staging origin followed by `/auth/callback`. Enable the skill scope if staging will test skill imports. Keep desktop mining and production OAuth credentials separate. Use invited corporation pilots and a staging-specific `NWMIN_MANAGERS` list.
 3. Run workspace tests and both dry runs. Pass the explicit staging config on every later command. The validator checks the staging Worker identity, separate binding, Worker entry point and Workers origin. [Cloudflare Worker configuration](https://developers.cloudflare.com/workers/wrangler/configuration/) · [EVE SSO](https://developers.eveonline.com/docs/services/sso/)
+
+The one-time command below created the staging D1 database in `NukeCaps` with explicit approval. Confirm the billing tier and obtain approval for the staging UUID and custom origin before migrations or deployment. [Staging approval proposal and costs](staging-acceptance.md#approval-proposal)
+
+```powershell
+$env:CLOUDFLARE_ACCOUNT_ID = '03fe1d4ffea910a049b612c2642bf5ec'
+npx wrangler d1 create evenwmin-staging --config wrangler.staging.example.jsonc --update-config=false
+```
 
 ```powershell
 npm ci
@@ -21,9 +28,6 @@ The following commands require separate authorization for remote staging. Review
 ```powershell
 npx wrangler d1 migrations list DB --remote --config wrangler.staging.local.jsonc
 npx wrangler d1 migrations apply DB --remote --config wrangler.staging.local.jsonc
-npx wrangler secret put EVE_CLIENT_ID --config wrangler.staging.local.jsonc
-npx wrangler secret put EVE_CLIENT_SECRET --config wrangler.staging.local.jsonc
-npx wrangler secret put NWMIN_MANAGERS --config wrangler.staging.local.jsonc
 ```
 
 Obtain the item and blueprint JSON Lines files from one pinned official SDE release. Generate SQL with the workspace importer. Retain the release, build, source checksums, and checked row counts. Test activation locally first. With staging write approval, use the same explicit config for the import and verify the active release and recipe counts. Use synthetic or separately approved staging data. [Workspace import procedure](../workspace/README.md#load-the-shared-eve-item-catalog) · [Official EVE static data](https://developers.eveonline.com/docs/services/static-data/)
@@ -31,7 +35,12 @@ Obtain the item and blueprint JSON Lines files from one pinned official SDE rele
 ```powershell
 npx wrangler d1 execute DB --remote --config wrangler.staging.local.jsonc --file $sqlFile
 npx wrangler deploy --config wrangler.staging.local.jsonc
+npx wrangler secret put EVE_CLIENT_ID --config wrangler.staging.local.jsonc
+npx wrangler secret put EVE_CLIENT_SECRET --config wrangler.staging.local.jsonc
+npx wrangler secret put NWMIN_MANAGERS --config wrangler.staging.local.jsonc
 ```
+
+Secret registration creates staging Worker versions. Include those version changes in rollout approval and record the active version after the final secret is installed.
 
 ## Acceptance and monitoring
 
