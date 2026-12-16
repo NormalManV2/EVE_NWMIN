@@ -312,7 +312,7 @@ export function openCommandCenter(api, activate, notice) {
                 return control;
             }));
             byId("commandMetrics").replaceChildren(...metrics(summary));
-            status.textContent = `Updated ${utc(summary.asOf)}`;
+            status.textContent = `${summary.environment === "staging" ? "Staging · " : ""}Updated ${utc(summary.asOf)}`;
             notice("");
             await draw();
         } catch (error) {

@@ -125,4 +125,14 @@ Applied `0012` to the local D1 preview. All 34 workspace tests and 27 Java tests
 
 The local query plan used the covering indexes for deadlines and project history. The portfolio material query joined commitments once and used catalog lookups keyed by snapshot and item name. It returned 30 material rows in roughly 20–29 ms on the saved dataset after tuning, compared with roughly 51 ms for the original correlated query. These are local SQLite timings. Each dashboard section stays within D1's query and bind limits. Cloudflare production CPU time and larger portfolios remain unverified. [Cloudflare D1 limits](https://developers.cloudflare.com/d1/platform/limits/)
 
-The next milestone is the **integrated industrial MVP security, performance, reliability, and production readiness review**. No production deployment was made. See the [Command Center runbook](../workspace/README.md#industrial-command-center).
+## Checkpoint 9 — integrated industrial MVP readiness review
+
+**Conditionally ready for staging.** Hardened EVE identity and membership validation, desktop pairing, and streamed request limits. Live market refresh checks published SDE items and the supported region before creating leases, then applies a shared refresh budget. Migration `0013` protects combined legacy and transferred stock reservations. Order claims respect declared capacity and cancelled split orders retain completed batch counts.
+
+Scoped stock checks handle larger corporate inventories. On the local synthetic fixture, the revised Revelation allocation preview took 19–23 ms and the advanced plan took 162–171 ms across 20 D1-style binding calls. Hosted CPU and load remain staging acceptance gates. The local official SDE matched independently calculated root-job inputs, runs and durations for Rifter, Paladin, Carbon Polymers and Revelation.
+
+All 42 workspace tests and 27 Java tests passed, including loopback desktop pairing. Both Worker dry runs passed. Fresh local D1 migration and representative upgrades preserved existing records. Isolated Edge verified manager and member workflows. A new Rifter campaign reached 100% fulfillment with four inputs and one copy run consumed once and 12.51 ISK recorded. A verified manual Stock adjustment then enabled a Rifter reservation for a Wolf. The linked output-receipt workflow remains deferred because existing stock adjustments cannot be safely matched to past orders.
+
+GitHub Actions verification and an isolated staging template are configured. Live staging, Actions execution, hosted performance, and rollback with the actual deployed Worker remain unverified. No remote deployment, migration, or push was made. [Findings register and evidence](production-readiness.md) · [Staging and deployment runbook](deployment.md)
+
+Next milestone is controlled staging deployment and operational acceptance testing, subject to explicit authorization. Centralized ESI Synchronization and Corporate Asset Integration follows acceptance.

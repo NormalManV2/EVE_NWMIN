@@ -154,11 +154,14 @@ export async function changeOrder(db, member, id, input) {
         UPDATE orders SET status = ?, assignee = ?, assignedTo = ?, revision = revision + 1,
             history = json_insert(history, '$[#]', json(?)), batches=?, outcome=?
         WHERE corporation = ? AND id = ? AND revision = ?
+        AND (?=0 OR NOT EXISTS (SELECT 1 FROM producer_load p WHERE p.corporation=orders.corporation AND p.pilot=?
+            AND p.slots IS NOT NULL AND (p.untilUtc IS NULL OR p.untilUtc<=? OR p.jobs>=p.slots)))
         AND (?='' OR EXISTS(SELECT 1 FROM eligible_producers e JOIN producer_load p USING(corporation,pilot)
             WHERE e.corporation=orders.corporation AND e.pool=? AND e.pilot=?
             AND (p.slots IS NULL OR (p.untilUtc>? AND p.slots>p.jobs)))) RETURNING *
     `).bind(next, action.claim ? member.pilot : null, action.claim ? member.name : null,
         JSON.stringify(event(member, action.label)),JSON.stringify(batches),outcome, member.corporation, id, row.revision,
+        Number(Boolean(action.claim)), member.pilot, new Date().toISOString(),
         pool||"",pool||"",member.pilot,new Date().toISOString()).first();
     if (!updated && pool) throw new Problem(409,"Check pool eligibility, capacity and the latest order status.");
     if (!updated) throw conflict;

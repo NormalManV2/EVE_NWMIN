@@ -1,4 +1,6 @@
 import { formatDecimal, halfUp, SCALE } from "./industrial-math.js";
+import { boundedText } from "./http.js";
+import { esiHeaders } from "./esi-request.js";
 
 const feeds = {
     prices: { path: "/markets/prices/", key: "type_id", fallbackMs: 3600000 },
@@ -8,6 +10,7 @@ const epoch = "1970-01-01T00:00:00.000Z";
 const date = value => Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
 
 export function priceText(input) {
+    if (typeof input !== "string" || input.length > 130) return null;
     const match = /^(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i.exec(input ?? "");
     if (!match) return null;
     const fraction = match[2] ?? "";
@@ -19,8 +22,12 @@ export function priceText(input) {
 }
 
 function compact(feed, text) {
-    const rows = JSON.parse(text, (key, value, context) => ["adjusted_price", "average_price", "cost_index"].includes(key) ?
-        priceText(context?.source ?? String(value)) : value);
+    const rows = JSON.parse(text, (key, value, context) => {
+        if (!["adjusted_price", "average_price", "cost_index"].includes(key) || value === null) return value;
+        const result = priceText(context?.source ?? String(value));
+        if (result === null || typeof value !== "number") throw new Error("Invalid ESI reference value.");
+        return result;
+    });
     if (!Array.isArray(rows) || !rows.length) throw new Error("Invalid ESI reference data.");
     const result = {};
     for (const row of rows) {
@@ -55,7 +62,8 @@ export async function refreshReference(db, fetcher = fetch, time = Date.now()) {
         try {
             const headers = { "X-Compatibility-Date": "2026-06-01", "User-Agent": "WINTERCORE industry planner" };
             if (current.etag) headers["If-None-Match"] = current.etag;
-            const response = await fetcher(`https://esi.evetech.net${specification.path}`, { headers, signal: AbortSignal.timeout(10000) });
+            const response = await fetcher(`https://esi.evetech.net${specification.path}`, {
+                headers: { ...headers, ...esiHeaders }, signal: AbortSignal.timeout(10000), redirect: "error" });
             const expires = date(response.headers.get("Expires")) ?? new Date(time + specification.fallbackMs).toISOString();
             const expiresAt = expires > now ? expires : lease;
             if (response.status === 304 && current.etag) {
@@ -71,7 +79,7 @@ export async function refreshReference(db, fetcher = fetch, time = Date.now()) {
                     .bind(retryAt, feed, lease).run();
                 return [feed, "unavailable"];
             }
-            const payload = compact(feed, await response.text());
+            const payload = compact(feed, await boundedText(response, 6000000));
             const sourceAt = date(response.headers.get("Last-Modified")) ?? now;
             await db.prepare(`UPDATE industry_reference_cache SET payload=?,etag=?,source_at=?,checked_at=?,expires_at=?,retry_after=NULL
                 WHERE feed=? AND retry_after=?`).bind(payload, response.headers.get("ETag"), sourceAt, now, expiresAt, feed, lease).run();

@@ -4,7 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync, readdirSync } from "node:fs";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { board, createOrder, changeOrder } from "../src/orders.js";
-import { browserLogin, workspaceMember } from "../src/auth.js";
+import { authenticate, browserLogin, workspaceMember } from "../src/auth.js";
+import { body as readBody } from "../src/http.js";
 import worker, { handle } from "../src/worker.js";
 import { assignProducer, availability, createPool, leaveProgram, program, saveProfile } from "../src/producers.js";
 import { accountOrder, stockLevel } from "../src/job-planning.js";
@@ -27,14 +28,21 @@ const builder = { ...member, pilot: 3, name: "Builder" };
 const request = { id: crypto.randomUUID(), item: "Retriever", quantity: 20, pickup: "Jita",
     destination: "HQ", notes: "", due: "2027-01-01T12:30:00.000Z" };
 
-function database(t) {
+function database(t, initialVersion = Infinity) {
     const sql = new DatabaseSync(":memory:");
     t.after(() => sql.close());
     const migrations = new URL("../migrations/", import.meta.url);
-    for (const name of readdirSync(migrations).sort()) {
-        sql.exec(readFileSync(new URL(name, migrations), "utf8"));
+    const files = readdirSync(migrations).sort();
+    let applied = 0;
+    function migrate(version = Infinity) {
+        while (applied < files.length && Number(files[applied].slice(0, 4)) <= version) {
+            sql.exec(readFileSync(new URL(files[applied], migrations), "utf8"));
+            applied++;
+        }
     }
+    migrate(initialVersion);
     return {
+        migrate,
         exec: script => sql.exec(script),
         batch(statements) {
             sql.exec("BEGIN");
@@ -471,6 +479,15 @@ test("public industry reference refresh honors expiry, ETags, stale policy and e
     await refreshReference(db, fetcher, now + 7200000);
     assert.equal(requests, 4);
     assert.equal((await industryReference(db, [101], [], new Date(now + 7200000).toISOString())).metadata.prices.stale, false);
+    const afterExpiry = now + 14400000;
+    const malformed = await refreshReference(db, async url => url.includes("/markets/")
+        ? Response.json([{ type_id: 101, average_price: "incomplete" }])
+        : new Response("[]", { headers: { "Content-Length": "9000000" } }), afterExpiry);
+    assert.equal(malformed.outcomes.prices, "unavailable");
+    assert.equal(malformed.outcomes.systems, "unavailable");
+    const preserved = await industryReference(db, [101], [30000142], new Date(afterExpiry).toISOString());
+    assert.deepEqual(preserved.prices.get(101).values, ["2.125", "9007199254740993.12"]);
+    assert.equal(preserved.systems.get(30000142).values[0], "0.0123456");
 });
 
 test("facility writes require an authorized manager and profiles cannot cross corporations", async t => {
@@ -1275,7 +1292,9 @@ test("production routes require membership, protect browser writes and redeem co
     assert.equal((await api("pair", { cookie, origin: "https://other.example" }, {})).status, 403);
     const pair = await (await api("pair", { cookie }, {})).json();
     assert.equal((await api("board", { authorization: "Bearer " + pair.code })).status, 401);
-    const desktop = await (await api("redeem", {}, pair)).json();
+    const redemptions = await Promise.all([api("redeem", {}, pair), api("redeem", {}, pair)]);
+    assert.deepEqual(redemptions.map(response => response.status).sort(), [200, 401]);
+    const desktop = await redemptions.find(response => response.status === 200).json();
     assert.equal((await api("redeem", {}, pair)).status, 401);
     const headers = { authorization: "Bearer " + desktop.token };
     assert.equal((await api("items?id=587", headers)).status, 200);
@@ -1298,32 +1317,35 @@ test("EVE sign-in checks state, token audience and current corporation membershi
     let audience = env.EVE_CLIENT_ID;
     let pilot = manager.pilot;
     let scopes = [];
+    let issuer = "https://login.eveonline.com";
+    let expiration = "5m";
+    let signer = privateKey;
     t.mock.method(globalThis, "fetch", async (url, options) => {
         switch (String(url)) {
             case "https://login.eveonline.com/v2/oauth/token": {
                 const token = await new SignJWT({ name: manager.name, scp: scopes })
                     .setProtectedHeader({ alg: "RS256", kid: "fixture" })
-                    .setSubject("CHARACTER:EVE:" + pilot).setIssuer("https://login.eveonline.com")
-                    .setAudience([audience, "EVE Online"]).setExpirationTime("5m").sign(privateKey);
+                    .setSubject("CHARACTER:EVE:" + pilot).setIssuer(issuer)
+                    .setAudience([audience, "EVE Online"]).setExpirationTime(expiration).sign(signer);
                 return Response.json({ access_token: token });
             }
             case "https://login.eveonline.com/oauth/jwks":
                 return Response.json({ keys: [key] });
-            case "https://esi.evetech.net/characters/1":
+            case "https://esi.evetech.net/characters/1/":
                 return Response.json({ corporation_id: corporation });
-            case "https://esi.evetech.net/characters/1/skills":
+            case "https://esi.evetech.net/characters/1/skills/":
                 assert.match(options.headers.Authorization, /^Bearer /);
                 return Response.json({ skills: [{ skill_id: 3380, active_skill_level: 3, trained_skill_level: 5 },
                     { skill_id: 999, active_skill_level: 5 }, { skill_id: 2403, active_skill_level: 4 }] });
-            case "https://esi.evetech.net/universe/groups/268":
+            case "https://esi.evetech.net/universe/groups/268/":
                 return Response.json({ types: [3380] });
-            case "https://esi.evetech.net/universe/groups/270":
-            case "https://esi.evetech.net/universe/groups/1218":
+            case "https://esi.evetech.net/universe/groups/270/":
+            case "https://esi.evetech.net/universe/groups/1218/":
                 return Response.json({ types: [] });
-            case "https://esi.evetech.net/universe/ids":
+            case "https://esi.evetech.net/universe/ids/":
                 assert.deepEqual(JSON.parse(options.body), ["Advanced Planetology"]);
                 return Response.json({ inventory_types: [{ id: 2403, name: "Advanced Planetology" }] });
-            case "https://esi.evetech.net/universe/names":
+            case "https://esi.evetech.net/universe/names/":
                 assert.deepEqual(JSON.parse(options.body), [3380, 2403]);
                 return Response.json([{ id: 3380, name: "Industry" }, { id: 2403, name: "Advanced Planetology" }]);
             default:
@@ -1337,6 +1359,7 @@ test("EVE sign-in checks state, token audience and current corporation membershi
     assert.equal((await callback("invalid")).status, 400);
     const login = await callback(state);
     assert.equal(login.status, 303);
+    assert.match(login.headers.getSetCookie().find(value => value.startsWith("session=")), /HttpOnly; SameSite=Lax; Max-Age=28800; Secure/);
     const cookie = login.headers.getSetCookie().find(value => value.startsWith("session=")).split(";")[0];
     const snapshot = () => worker.fetch(new Request(origin + "/api/board", { headers: { cookie } }), env);
     assert.equal((await (await snapshot()).json()).member.manager, true);
@@ -1366,4 +1389,200 @@ test("EVE sign-in checks state, token audience and current corporation membershi
     corporation = manager.corporation;
     audience = "another-client";
     assert.equal((await callback(state)).status, 401);
+    audience = env.EVE_CLIENT_ID;
+    issuer = "https://example.invalid";
+    assert.equal((await callback(state)).status, 401);
+    issuer = "https://login.eveonline.com";
+    expiration = "1m ago";
+    assert.equal((await callback(state)).status, 401);
+    expiration = "5m";
+    signer = (await generateKeyPair("RS256")).privateKey;
+    assert.equal((await callback(state)).status, 401);
+});
+
+test("workspace JSON checks length and counts UTF-8 bytes as the body arrives", async () => {
+    const stream = chunks => new ReadableStream({
+        start(controller) {
+            for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+            controller.close();
+        }
+    });
+    const requestWith = (chunks, headers = {}) => new Request(origin + "/api/orders", {
+        method: "POST", duplex: "half", body: stream(chunks), headers: { "Content-Type": "application/json", ...headers }
+    });
+    const exact = '{"item":"É"}';
+    assert.deepEqual(await readBody(requestWith([exact.slice(0, 7), exact.slice(7)]), 13), { item: "É" });
+    await assert.rejects(readBody(requestWith([exact]), 12), { status: 413 });
+    await assert.rejects(readBody(requestWith([exact], { "Content-Length": "1" }), 12), { status: 413 });
+    await assert.rejects(readBody(requestWith(["{}"], { "Content-Length": "100" }), 12), { status: 413 });
+    await assert.rejects(readBody(requestWith(["{"]), 12), { status: 400 });
+    await assert.rejects(readBody(requestWith(["{}"], { "Content-Type": "text/plain" }), 12), { status: 415 });
+});
+
+test("ESI membership outages preserve sessions without authorizing requests and revoked sessions stay revoked", async t => {
+    const env = { DB: database(t), PUBLIC_ORIGIN: origin, NWMIN_MANAGERS: "1" };
+    const login = await browserLogin(env, member, false);
+    const cookie = login.headers.getSetCookie().find(value => value.startsWith("session=")).split(";")[0];
+    const request = () => new Request(origin + "/api/board", { headers: { cookie } });
+    env.DB.exec("UPDATE sessions SET verified=0");
+    let reply = async () => Response.json({ incomplete: true });
+    t.mock.method(globalThis, "fetch", async (_url, config) => {
+        assert.ok(config.signal instanceof AbortSignal);
+        assert.equal(config.redirect, "error");
+        assert.equal(config.headers["X-Compatibility-Date"], "2026-06-01");
+        return reply();
+    });
+    await assert.rejects(authenticate(request(), env, false), { status: 503 });
+    reply = async () => { throw new Error("Temporary network failure"); };
+    await assert.rejects(authenticate(request(), env, false), { status: 503 });
+    assert.equal(env.DB.prepare("SELECT verified FROM sessions").bind().first().verified, 0);
+    reply = async () => Response.json({ corporation_id: member.corporation });
+    assert.equal((await authenticate(request(), env, false)).member.pilot, member.pilot);
+    env.DB.exec("UPDATE sessions SET verified=0");
+    reply = async () => {
+        env.DB.exec("DELETE FROM sessions");
+        return Response.json({ corporation_id: member.corporation });
+    };
+    await assert.rejects(authenticate(request(), env, false), { status: 401 });
+    assert.equal(env.DB.prepare("SELECT count(*) AS count FROM sessions").bind().first().count, 0);
+});
+
+test("market refresh validates catalog and region before using a bounded shared refresh budget", async t => {
+    const db = await productionFixture(t);
+    const now = Date.parse("2026-01-01T00:00:00.000Z");
+    let calls = 0;
+    const fetcher = async () => { calls++; return Response.json([]); };
+    await assert.rejects(refreshMarketQuote(db, 99999999, 101, fetcher, now), { status: 400 });
+    await assert.rejects(refreshMarketQuote(db, 10000002, 99999999, fetcher, now), { status: 400 });
+    assert.equal(calls, 0);
+    assert.equal(db.prepare("SELECT count(*) AS count FROM industry_market_quotes").bind().first().count, 0);
+    const ids = db.prepare("SELECT type_id AS id FROM sde_types WHERE published=1 ORDER BY type_id LIMIT 7").bind().all().results;
+    const results = await Promise.all(ids.map(item => refreshMarketQuote(db, 10000002, item.id, fetcher, now)));
+    assert.equal(results.filter(row => row.outcome === "updated").length, 6);
+    assert.equal(results.filter(row => row.outcome === "rate-limited").length, 1);
+    assert.equal(calls, 6);
+    const retry = await refreshMarketQuote(db, 10000002, ids.at(-1).id, fetcher, now + 60001);
+    assert.equal(retry.outcome, "updated");
+    assert.equal(calls, 7);
+});
+
+test("legacy stock, existing orders, identities, blueprints and projects survive representative migration upgrades", async t => {
+    for (const startingVersion of [4, 6, 9, 12]) {
+        const db = database(t, startingVersion);
+        const id = crypto.randomUUID();
+        const history = JSON.stringify([{ pilot: member.pilot, name: member.name, label: "Ready for receipt", at: request.due }]);
+        const session = await browserLogin({ DB: db }, member, true);
+        const cookie = session.headers.getSetCookie().find(value => value.startsWith("session=")).split(";")[0];
+        db.prepare("INSERT INTO stock VALUES (?,?,?)").bind(manager.corporation, "Mineral", 10).run();
+        db.prepare("INSERT INTO producers(corporation,pilot,name,skills,source,updated,revision) VALUES (?,?,?,?,?,?,?)")
+            .bind(manager.corporation, member.pilot, member.name, '{"Industry":3}', "Manual", request.due, crypto.randomUUID()).run();
+        await createPool(db, manager, { name: "Legacy pool", requirements: { Industry: 1 } });
+        db.prepare(`INSERT INTO orders (corporation,id,item,quantity,pickup,destination,due,notes,requester,requestedBy,status,history,reserved,actual)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'{"Mineral":3}',NULL)`)
+            .bind(manager.corporation, id, "Assembly", 1, request.pickup, request.destination, request.due, "",
+                member.pilot, member.name, "DELIVERED", history).run();
+        const completedId = crypto.randomUUID();
+        db.prepare(`INSERT INTO orders (corporation,id,item,quantity,pickup,destination,due,notes,requester,requestedBy,status,history,actual)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'{"Materials":"2.17"}')`)
+            .bind(manager.corporation, completedId, "Earlier delivery", 1, request.pickup, request.destination, request.due, "",
+                member.pilot, member.name, "COMPLETE", history).run();
+        let projectId;
+        if (startingVersion >= 6) {
+            const blueprintId = crypto.randomUUID();
+            db.prepare(`INSERT INTO corporate_blueprints(corporation,id,blueprint_type_id,kind,quantity,me,te,remaining_runs,location,status,notes,created_at,updated_at)
+                VALUES (?,?,205,'copy',1,0,0,2,'Station','available','Legacy record',?,?)`)
+                .bind(manager.corporation, blueprintId, request.due, request.due).run();
+        }
+        if (startingVersion >= 9) projectId = (await createProject(db, manager, { name: "Existing campaign" })).id;
+        assert.equal(db.prepare("SELECT available FROM stock_balance WHERE corporation=? AND item='Mineral'").bind(manager.corporation).first().available, 7);
+        db.migrate();
+        assert.equal((await authenticate(new Request(origin, { headers: { cookie } }), { DB: db }, true)).member.pilot, member.pilot);
+        assert.equal((await program(db, member)).pools[0].name, "Legacy pool");
+        if (startingVersion >= 6) {
+            const blueprint = db.prepare("SELECT remaining_runs,consumed_runs FROM corporate_blueprints").bind().first();
+            assert.deepEqual([blueprint.remaining_runs, blueprint.consumed_runs], [2, 0]);
+        }
+        if (projectId) assert.equal((await findProject(db, manager, projectId)).profile.name, "Existing campaign");
+        assert.equal((await board(db, member)).orders.find(row => row.id === completedId).actual.Materials, "2.17");
+        const active = (await board(db, member)).orders.find(row => row.id === id);
+        assert.deepEqual(active.reserved, { Mineral: 3 });
+        await changeOrder(db, member, id, { next: "COMPLETE", revision: active.revision });
+        await assert.rejects(changeOrder(db, member, id, { next: "COMPLETE", revision: active.revision }), { status: 409 });
+        assert.equal(db.prepare("SELECT quantity FROM stock WHERE corporation=?").bind(manager.corporation).first().quantity, 7);
+        assert.deepEqual(db.prepare("PRAGMA foreign_key_check").bind().all().results, []);
+    }
+});
+
+test("legacy linked-order writes cannot exceed the combined material requirement after a transfer", async t => {
+    const db = await productionFixture(t);
+    const admin = await projectApi(db, manager, true);
+    let taskId;
+    const context = await approvedAllocProject(admin, { name: "Legacy settlement", resources: [{ typeId: 106, quantity: 6 }] }, async post => {
+        taskId = (await post("/tasks", { title: "Assembly", typeId: 101, quantity: 4, category: "manufacturing" }, 201)).taskId;
+    });
+    await stockLevel(db, manager, { item: "Mineral", previous: 0, quantity: 10 });
+    const order = await createOrder(db, manager, { ...request, id: crypto.randomUUID(), item: "Assembly", quantity: 4,
+        plan: { kind: "Manufacturing", materials: { Mineral: 4 } } });
+    await context.post(`/tasks/${taskId}`, { operation: "link_order", orderId: order.id });
+    const reserved = await context.allocation("reserve", { items: [inventoryLine(106, 2)] });
+    await context.allocation("transfer", { allocationId: reserved.allocations[0].id, orderId: order.id });
+    assert.throws(() => db.prepare("UPDATE orders SET reserved=? WHERE corporation=? AND id=?")
+        .bind('{"Mineral":3}', manager.corporation, order.id).run(), /legacy reservation exceeds project scope/);
+    const current = (await board(db, manager)).orders.find(row => row.id === order.id);
+    assert.deepEqual(current.reserved, { Mineral: 2 });
+    await accountOrder(db, manager, order.id, { operation: "reserve", revision: current.revision });
+    assert.deepEqual((await board(db, manager)).orders.find(row => row.id === order.id).reserved, { Mineral: 4 });
+});
+
+test("plans and allocations work with 2,000 unrelated inventory records", async t => {
+    const db = await productionFixture(t);
+    db.prepare("UPDATE sde_types SET name=?,name_key=? WHERE type_id=106").bind("Échantillon", "échantillon").run();
+    await stockLevel(db, manager, { item: "Échantillon", previous: 0, quantity: 10 });
+    db.prepare(`WITH RECURSIVE sequence(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM sequence WHERE n<2000)
+        INSERT INTO stock SELECT ?, 'Unrelated fixture '||n, 100 FROM sequence`).bind(manager.corporation).run();
+    const plan = await calculateProduction(productionData(db, manager.corporation), { typeId: 106, quantity: 3 });
+    assert.equal(plan.requirements[0].stockAllocated, 3);
+    assert.ok(plan.warnings.some(warning => warning.code === "SCOPED_STOCK"));
+    const admin = await projectApi(db, manager, true);
+    const context = await approvedAllocProject(admin, { name: "Large stockroom", resources: [{ typeId: 106, quantity: 6 }] });
+    const held = await context.allocation("reserve", { items: [inventoryLine(106, 4)] });
+    assert.equal(held.allocations[0].quantity, 4);
+    const detail = await responseJson(admin(context.path));
+    assert.equal(detail.resources.items[0].available, 6);
+});
+
+test("direct claims respect declared producer capacity", async t => {
+    const db = database(t);
+    await availableProducer(db, builder, { Industry: 3 }, 1);
+    const orders = await Promise.all([1, 2].map(() => createOrder(db, manager, { ...request, id: crypto.randomUUID() })));
+    await Promise.all(orders.map(row => changeOrder(db, manager, row.id, { next: "APPROVED", revision: row.revision })));
+    const attempts = await Promise.allSettled(orders.map(row => changeOrder(db, builder, row.id, { next: "PRODUCTION", revision: row.revision + 1 })));
+    assert.equal(attempts.filter(row => row.status === "fulfilled").length, 1);
+    assert.equal(attempts.find(row => row.status === "rejected").reason.status, 409);
+});
+
+test("cancelling a split order retains finished batch counts and requires replacement review", async t => {
+    const db = await productionFixture(t);
+    const admin = await projectApi(db, manager, true);
+    await availableProducer(db, builder, { Industry: 3 }, 1);
+    await createPool(db, manager, { name: "Assembly pool", requirements: { Industry: 1 } });
+    let taskId;
+    const context = await approvedAllocProject(admin, { name: "Partial campaign" }, async post => {
+        taskId = (await post("/tasks", { title: "Assembly", typeId: 101, quantity: 4, category: "manufacturing" }, 201)).taskId;
+    });
+    const order = await createOrder(db, manager, { ...request, id: crypto.randomUUID(), item: "Assembly", quantity: 4,
+        plan: { kind: "Manufacturing", pool: "Assembly pool" } });
+    await context.post(`/tasks/${taskId}`, { operation: "link_order", orderId: order.id });
+    const approved = await changeOrder(db, manager, order.id, { next: "APPROVED", revision: order.revision });
+    await assignProducer(db, manager, { pilot: builder.pilot, pool: "Assembly pool", order: order.id, revision: approved.revision, quantity: 2 });
+    const assigned = (await board(db, builder)).orders.find(row => row.id === order.id);
+    const partlyFinished = await changeOrder(db, builder, order.id, { next: "finish-0", revision: assigned.revision });
+    await changeOrder(db, manager, order.id, { next: "CANCELLED", revision: partlyFinished.revision });
+    const detail = await responseJson(admin(context.path));
+    assert.equal(detail.tasks[0].status, "cancelled");
+    assert.equal(detail.tasks[0].completedQuantity, 2);
+    await context.post("/proposals", { operation: "generate", planRevision: null });
+    const proposals = await responseJson(admin(context.path + "/proposals"));
+    assert.equal(proposals.items[0].facts.quantity, 2);
+    assert.ok(proposals.items[0].blockers.some(blocker => blocker.code === "manual_planning"));
 });

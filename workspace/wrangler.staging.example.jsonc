@@ -1,0 +1,19 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "evenwmin-workspace-staging",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-06-01",
+  "workers_dev": true,
+  "vars": {
+    "WORKSPACE_ENV": "staging",
+    "PUBLIC_ORIGIN": "https://evenwmin-workspace-staging.REPLACE_WITH_WORKERS_SUBDOMAIN.workers.dev"
+  },
+  "assets": { "directory": "./public" },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "evenwmin-staging",
+      "database_id": "REPLACE_WITH_STAGING_D1_UUID"
+    }
+  ]
+}
