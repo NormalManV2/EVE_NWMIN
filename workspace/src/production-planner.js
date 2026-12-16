@@ -155,9 +155,13 @@ function productionOrder(items, recipes, root, maxDepth) {
     return ordered.reverse();
 }
 
-async function loadStock(data, snapshot, warnings) {
-    const rows = await data.stock();
-    if (rows.length > 1000) graphLimit("STOCK_LIMIT", "1,000 stock rows");
+async function loadStock(data, snapshot, warnings, itemIds) {
+    let rows = await data.stock();
+    if (rows.length > 1000 && data.scopedStock) {
+        rows = await data.scopedStock(snapshot, itemIds);
+        warnings.push({ code: "SCOPED_STOCK", message: "Stock checks were limited to names relevant to this plan." });
+    }
+    if (rows.length > 1000) graphLimit("STOCK_LIMIT", "1,000 matching stock rows");
     const names = [...new Set(rows.map(row => row.item.trim().toLowerCase()))];
     const matches = new Map((await data.stockTypes(snapshot, names)).map(row => [row.nameKey, row]));
     const balances = new Map();
@@ -226,7 +230,7 @@ export async function calculateProduction(data, input, jobBuilder) {
     const selectedBlueprints = [...new Set([...recipes.values()].map(recipe => recipe.blueprintTypeId))];
     const holdings = await data.holdings(selectedBlueprints);
     if (holdings.length > 2000) graphLimit("BLUEPRINT_LIMIT", "2,000 blueprint holdings");
-    const balances = await loadStock(data, snapshot, warnings);
+    const balances = await loadStock(data, snapshot, warnings, [...items.keys()]);
     if ((await data.catalog())?.snapshot !== snapshot) {
         throw new PlanningError("CATALOG_CHANGED", "The active SDE release changed during calculation. Retry.", {}, 409);
     }

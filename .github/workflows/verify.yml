@@ -1,0 +1,48 @@
+name: Verify WINTERCORE
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: workspace/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Verify the workspace
+        working-directory: workspace
+        run: |
+          npm ci
+          npm test
+          npm run check
+          npm run check:staging
+      - name: Test Java and desktop pairing with local D1
+        run: |
+          npm --prefix workspace run dev > "$RUNNER_TEMP/workspace-preview.log" 2>&1 &
+          preview=$!
+          trap 'kill "$preview" 2>/dev/null || true' EXIT
+          for attempt in {1..45}; do
+            if curl --fail --silent http://127.0.0.1:8787/api/preview >/dev/null; then
+              EVENWMIN_PREVIEW_PORT=8787 bash ./gradlew test --no-daemon
+              exit $?
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/workspace-preview.log"
+          exit 1

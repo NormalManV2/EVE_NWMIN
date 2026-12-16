@@ -1,0 +1,50 @@
+# WINTERCORE staging and deployment
+
+Use Java 21, the Gradle wrapper, Node.js 22.19 or later, and the Wrangler dependency in the workspace lockfile. Run `npm ci` in `workspace`. CI uses the lockfile, workspace tests, both Worker dry runs, and Java tests with loopback D1 for pairing. Local verification requires no Cloudflare or EVE credentials.
+
+## Staging setup
+
+1. After staging infrastructure is authorized, obtain a separate D1 database named `evenwmin-staging` and the Workers subdomain reserved for `evenwmin-workspace-staging`. Copy `workspace/wrangler.staging.example.jsonc` to the ignored `workspace/wrangler.staging.local.jsonc`. Fill in the actual staging UUID and HTTPS Workers origin. Compare the UUID against the Cloudflare dashboard and production configuration.
+2. Register a separate EVE web application with the exact staging origin followed by `/auth/callback`. Enable the skill scope if staging will test skill imports. Keep desktop mining and production OAuth credentials separate. Use invited corporation pilots and a staging-specific `NWMIN_MANAGERS` list.
+3. Run workspace tests and both dry runs. Pass the explicit staging config on every later command. The validator checks the staging Worker identity, separate binding, Worker entry point and Workers origin. [Cloudflare Worker configuration](https://developers.cloudflare.com/workers/wrangler/configuration/) · [EVE SSO](https://developers.eveonline.com/docs/services/sso/)
+
+```powershell
+npm ci
+npm test
+npm run check
+npm run check:staging
+npm run check:staging -- wrangler.staging.local.jsonc
+```
+
+The following commands require separate authorization for remote staging. Review the Worker name and D1 binding before accepting each prompt.
+
+```powershell
+npx wrangler d1 migrations list DB --remote --config wrangler.staging.local.jsonc
+npx wrangler d1 migrations apply DB --remote --config wrangler.staging.local.jsonc
+npx wrangler secret put EVE_CLIENT_ID --config wrangler.staging.local.jsonc
+npx wrangler secret put EVE_CLIENT_SECRET --config wrangler.staging.local.jsonc
+npx wrangler secret put NWMIN_MANAGERS --config wrangler.staging.local.jsonc
+```
+
+Obtain the item and blueprint JSON Lines files from one pinned official SDE release. Generate SQL with the workspace importer. Retain the release, build, source checksums, and checked row counts. Test activation locally first. With staging write approval, use the same explicit config for the import and verify the active release and recipe counts. Use synthetic or separately approved staging data. [Workspace import procedure](../workspace/README.md#load-the-shared-eve-item-catalog) · [Official EVE static data](https://developers.eveonline.com/docs/services/static-data/)
+
+```powershell
+npx wrangler d1 execute DB --remote --config wrangler.staging.local.jsonc --file $sqlFile
+npx wrangler deploy --config wrangler.staging.local.jsonc
+```
+
+## Acceptance and monitoring
+
+- Verify the staging label, HTTPS and the callback origin. Sign in with an approved manager and ordinary pilot. Confirm an outside pilot is denied. Exercise session expiry, membership loss after revalidation, temporary ESI failures and single-use desktop pairing.
+- Verify import idempotency and the active release. Run the Rifter build through plan, approval, holds, proposal conversion, assignment, receipt and expenses. Record custody in Stock and reserve an intermediate item for its dependent job. Try simultaneous requests for the same stock, copy and proposal. Verify holdings, settlement history, and actual costs.
+- Run a large Revelation plan and measure cold and warm CPU, D1 reads, subrequests, response sizes and p95 latency with concurrent desktop and browser traffic. Monitor Worker exceptions, D1 failures, HTTP 429 and 503 responses, stale data and reconciliation disputes. Keep credentials and session or OAuth payloads out of shared logs. [Worker limits](https://developers.cloudflare.com/workers/platform/limits/) · [D1 limits](https://developers.cloudflare.com/d1/platform/limits/)
+- Check keyboard navigation, error and empty states, and Stock confirmations. Compare ledger totals and test the currently deployed Worker against migrated staging data before authorizing a production rollout.
+
+## Production rollout and recovery
+
+1. Require explicit production approval after staging acceptance. Record the approved commit, currently running Worker version, migration set, database target, active SDE release, cutover window and responsible operator. Confirm recovery capability. Capture a D1 Time Travel bookmark or the available backup for the database storage version. Rehearse restoration on isolated data. [D1 Time Travel and backups](https://developers.cloudflare.com/d1/reference/time-travel/)
+2. Pause new commitments during schema and Worker cutover. Review pending migrations against the identified database. Apply authorized migrations before enabling routes that depend on them. Confirm schema health and the active SDE release before reopening writes. Verify role checks, pairing, stock and blueprint reservations, work order status and costs. [D1 migration behavior](https://developers.cloudflare.com/d1/reference/migrations/)
+3. For a Worker-only rollback, use an audited version that understands active allocation and proposal records. Representative legacy orders still settle after migrating. Older boards can omit transferred commitments from their UI. Migration `0013` guards legacy stock increases at the database boundary. The exact hosted version and rollback behavior still require rehearsal.
+4. For schema or data recovery, pause writes and reconcile post-bookmark commitments and financial changes before an authorized restore. A point-in-time restoration can discard subsequent writes. Record what must be replayed or reconciled, verify stock and copy-run totals, and reopen writes after smoke tests.
+
+Regional top-of-book refresh supports The Forge for published catalog items. Larger trades may execute at different prices. Stock counts are manually maintained. Record physically received outputs in Stock with an order reference before reserving downstream inputs. The Command Center has bounded report windows and the legacy board synchronizes retained order history. [Readiness findings and measured scope](production-readiness.md)

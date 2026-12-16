@@ -245,3 +245,7 @@ When a completed job's output is needed downstream, check the receipt in Stock a
 | `/api/command-center/activity` | Existing audit records, with optional `kind=project`, `allocation` or `order`. Pass the returned `nextBefore` as `before` to continue. |
 
 The dashboard reads existing records. Make changes in the linked project, work order, allocation or producer workflow, then refresh the dashboard.
+
+Live quote refresh supports The Forge and published items in the active SDE. Cached regional quotes remain readable under the existing expiry policy. A shared refresh budget protects ESI. Record physical stock receipts explicitly before reserving upstream outputs for downstream jobs.
+
+See the [isolated staging and deployment runbook](../docs/deployment.md) and the [production readiness report](../docs/production-readiness.md).

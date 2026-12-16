@@ -29,7 +29,10 @@ async function route(request, env, preview) {
         return json({ token: await redeem(env, (await body(request)).code) });
     }
     const { session, member } = await authenticate(request, env, preview);
-    if (method === "GET" && /^\/api\/command-center(?:\/[a-z]+)?$/.test(pathname)) return json(await commandSection(env.DB, member, url));
+    if (method === "GET" && /^\/api\/command-center(?:\/[a-z]+)?$/.test(pathname)) {
+        const result = await commandSection(env.DB, member, url);
+        return json(pathname === "/api/command-center" && env.WORKSPACE_ENV === "staging" ? { ...result, environment: "staging" } : result);
+    }
     if (/^\/api\/projects(?:\/|$)/.test(pathname)) return projectRoutes(request, url, env.DB, member, preview ? null : corporationOf);
     if (method === "GET" && pathname === "/api/coordination/departments") return json(await departments(env.DB, member.corporation));
     if (method === "GET" && pathname === "/api/coordination/workload") return json(await workload(env.DB, member));
@@ -109,7 +112,7 @@ export async function handle(request, env, preview = false) {
         return await route(request, env, preview);
     } catch (error) {
         if (error instanceof PlanningError) return json({ complete: false, error: error.message, issues: [error.issue] }, error.status);
-        if (/blueprint has committed capacity|stock below commitments/i.test(error.message)) {
+        if (/blueprint has committed capacity|stock below commitments|legacy reservation exceeds project scope/i.test(error.message)) {
             return json({ error: "This adjustment conflicts with recorded commitments. Reconcile existing allocations first." }, 409);
         }
         const known = error instanceof Problem;

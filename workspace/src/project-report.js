@@ -23,7 +23,7 @@ function fulfilled(task) {
     if (task.order.status === "COMPLETE") return task.quantity;
     if (task.category === "manufacturing" || task.category === "reaction") {
         if (orderFinishedProduction.has(task.order.status)) return task.quantity;
-        if (task.order.status === "BATCHES") return Math.min(task.quantity,
+        if (task.order.status === "BATCHES" || task.order.status === "CANCELLED") return Math.min(task.quantity,
             task.order.batches.reduce((total, batch) => total + (batch.done ? batch.quantity : 0), 0));
     }
     return 0;
@@ -103,7 +103,7 @@ async function resourceReport(db, project, snapshot, tasks) {
     if (!requirements.length) return { items: [], warnings: [] };
     const data = productionData(db, project.corporation);
     const active = await db.prepare("SELECT snapshot FROM sde_catalog WHERE id=?").bind(1).first();
-    const stockRows = await data.stock();
+    const stockRows = active ? await data.scopedStock(active.snapshot, requirements.map(row => row.typeId)) : [];
     const reservations = tasks.filter(task => task.order && !["COMPLETE", "CANCELLED"].includes(task.order.status))
         .flatMap(task => Object.entries(task.order.reserved ?? {}));
     const { results: projectHolds } = await db.prepare(`SELECT type_id AS typeId,

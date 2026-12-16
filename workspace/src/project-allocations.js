@@ -17,16 +17,19 @@ const checkedArray = input => {
 };
 
 async function scopeData(db, project) {
-    const [scope, committed, balances, blueprints, plan, tasks, legacy] = await Promise.all([
-        db.prepare(`SELECT r.type_id AS typeId,r.required,t.name,t.name_key AS nameKey,
+    const scope = await db.prepare(`SELECT r.type_id AS typeId,r.required,t.name,t.name_key AS nameKey,
             (SELECT count(*) FROM sde_types n WHERE n.snapshot=c.snapshot AND n.name_key=t.name_key) AS matches
             FROM project_resource_scope r LEFT JOIN sde_catalog c ON c.id=1
-            LEFT JOIN sde_types t ON t.snapshot=c.snapshot AND t.type_id=r.type_id WHERE r.corporation=? AND r.project_id=?`).bind(...key(project)).all(),
+            LEFT JOIN sde_types t ON t.snapshot=c.snapshot AND t.type_id=r.type_id WHERE r.corporation=? AND r.project_id=?`).bind(...key(project)).all();
+    const names = scope.results.filter(row => row.matches === 1).map(row => row.nameKey);
+    const [committed, balances, blueprints, plan, tasks, legacy] = await Promise.all([
         db.prepare(`SELECT ${fields} FROM resource_allocations WHERE corporation=? AND project_id=? AND
             (status IN ('reserved','consumed','proposed') OR (kind='original' AND status='released' AND action IN ('consume','order_blueprint_fulfilled')))
             ORDER BY created_at,id LIMIT 2001`).bind(...key(project)).all(),
-        db.prepare("SELECT item,quantity,available,order_reserved,project_reserved FROM stock_balance WHERE corporation=? ORDER BY item LIMIT 1001")
-            .bind(project.corporation).all(),
+        db.prepare(`SELECT item,quantity,available,order_reserved,project_reserved FROM stock_balance WHERE corporation=?
+            AND (lower(trim(item)) IN (SELECT value FROM json_each(?)) OR length(CAST(item AS BLOB))>length(item))
+            ORDER BY item LIMIT 1001`)
+            .bind(project.corporation, JSON.stringify(names)).all(),
         db.prepare(`SELECT id,blueprint_type_id AS typeId,kind,remaining_capacity AS remainingCapacity,reserved_capacity AS reservedCapacity,
             available_capacity AS availableCapacity,consumed_runs AS consumedRuns,location,status,me,te FROM blueprint_capacity
             WHERE corporation=? AND archived_at IS NULL ORDER BY blueprint_type_id,id LIMIT 2001`).bind(project.corporation).all(),
@@ -188,14 +191,14 @@ async function replay(db, project, id, digest) {
 
 export async function changeAllocations(db, project, member, input) {
     editOnly(project, member);
+    const operation = select(input.operation, ["reserve", "propose", "resize", "release", "transfer", "consume"], "allocation operation");
+    if (operation === "transfer" || operation === "consume") managerOnly(member);
     const request = uuid(input.requestId, "idempotency request ID");
     const digest = await fingerprint(input);
     const prior = await replay(db, project, request, digest);
     if (prior) return prior;
     checkRevision(project, input.revision);
     if (input.planRevision !== project.plan_revision) throw new Problem(409, "Refresh the selected plan revision.");
-    const operation = select(input.operation, ["reserve", "propose", "resize", "release", "transfer", "consume"], "allocation operation");
-    if (operation === "transfer" || operation === "consume") managerOnly(member);
     const reason = text(input.reason, "an allocation reason", 600, true);
     if (input.partial !== undefined && (operation !== "reserve" || typeof input.partial !== "boolean")) throw new Problem(400, "Partial allocation is available for reserve requests.");
     const data = await scopeData(db, project);

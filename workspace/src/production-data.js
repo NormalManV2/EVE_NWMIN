@@ -36,6 +36,12 @@ export function productionData(db, corporation) {
             WHERE i.corporation = ? AND i.available_capacity>0 ORDER BY i.id LIMIT 2001`,
         JSON.stringify(ids), corporation),
         stock: () => rows(`SELECT item, quantity, available FROM stock_balance WHERE corporation = ? ORDER BY item LIMIT 1001`, corporation),
+        // SQLite lower() handles ASCII. Send non-ASCII labels to the existing Unicode name resolver.
+        scopedStock: (snapshot, ids) => rows(`SELECT item,quantity,available FROM stock_balance b WHERE b.corporation=?
+            AND (lower(trim(b.item)) IN (SELECT t.name_key FROM json_each(?) ids
+                CROSS JOIN sde_types t ON t.snapshot=? AND t.type_id=ids.value)
+                OR length(CAST(b.item AS BLOB))>length(b.item))
+            ORDER BY b.item LIMIT 1001`, corporation, JSON.stringify(ids), snapshot),
         stockTypes: (snapshot, names) => rows(`SELECT t.name_key AS nameKey, count(*) AS matches, min(t.type_id) AS typeId
             FROM json_each(?) requested JOIN sde_types t ON t.snapshot = ? AND t.name_key = requested.value
             GROUP BY t.name_key`, JSON.stringify(names), snapshot)
