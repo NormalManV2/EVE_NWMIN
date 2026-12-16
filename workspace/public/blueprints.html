@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blueprint Library · NWMIN</title>
+  <link rel="stylesheet" href="/style.css"><script type="module" src="/blueprints.js"></script>
+</head>
+<body>
+  <header><div class="wrap bar"><div class="brand"><span class="mark" aria-hidden="true"></span> NWMIN</div>
+    <a href="/">Command Center</a><a href="/?view=orders">Order board</a><span id="identity"></span></div></header>
+  <main class="wrap">
+    <div class="title"><h1>Blueprint Library</h1></div>
+    <p id="feedback" role="status"></p>
+    <div id="library" hidden>
+      <section aria-labelledby="inventoryTitle">
+        <h2 id="inventoryTitle">Corporation inventory</h2>
+        <form id="inventorySearch" class="bar">
+          <label>Search inventory<input name="q" type="search" maxlength="256" placeholder="Blueprint, location or custodian ID"></label>
+          <label>Kind<select name="kind"><option value="">All kinds</option><option value="original">Originals</option><option value="copy">Copies</option></select></label>
+          <label>Availability<select name="status"><option value="">All statuses</option><option value="available">Available</option><option value="reserved">Reserved</option><option value="in_use">In use</option><option value="unavailable">Unavailable</option></select></label>
+          <button>Search</button>
+        </form>
+        <div id="inventoryResults"></div><button type="button" id="moreInventory" hidden>More inventory</button>
+      </section>
+      <section aria-labelledby="catalogTitle">
+        <h2 id="catalogTitle">Static blueprint catalog</h2>
+        <form id="catalogSearch" class="bar">
+          <label>Find by<select name="mode"><option value="blueprint">Blueprint name or type ID</option><option value="product">Manufactured product name or type ID</option></select></label>
+          <label>Search catalog<input name="q" type="search" maxlength="256" placeholder="Rifter"></label>
+          <button>Search</button>
+        </form>
+        <div id="catalogResults"></div><button type="button" id="moreCatalog" hidden>More blueprints</button>
+      </section>
+    </div>
+  </main>
+  <dialog id="details">
+    <button type="button" class="quiet" data-close>Close</button><h2 id="definitionTitle"></h2>
+    <p id="definitionInfo"></p><div id="activities"></div>
+    <form id="runForm">
+      <h3>Corporation production availability</h3>
+      <label>Activity<select name="activity"></select></label>
+      <label>Requested runs<input name="runs" type="number" min="1" max="2147483647" value="1" required></label>
+      <button>Check availability</button>
+    </form>
+    <p id="runResult" role="status"></p><div id="runRecords"></div>
+  </dialog>
+  <dialog id="editor">
+    <button type="button" class="quiet" data-close>Close</button><h2 id="editorTitle"></h2>
+    <form id="recordForm">
+      <label>Kind<select name="kind"><option value="original">Original</option><option value="copy">Copy</option></select></label>
+      <label>Material efficiency (%)<input name="me" type="number" required min="0" max="10" value="0"></label>
+      <label>Time efficiency (%)<input name="te" type="number" required min="0" max="20" value="0"></label>
+      <label>Recorded licensed runs, including runs settled in WINTERCORE<input name="remainingRuns" type="number" min="1" max="2147483647"></label>
+      <label>Quantity<input name="quantity" type="number" required min="1" max="2147483647" value="1"></label>
+      <label>Location<input name="location" required maxlength="160"></label>
+      <label>Custodian character ID<input name="custodian" inputmode="numeric" pattern="[0-9]+" maxlength="16"></label>
+      <label>Availability<select name="status"><option value="available">Available</option><option value="reserved">Reserved</option><option value="in_use">In use</option><option value="unavailable">Unavailable</option></select></label>
+      <label>Notes<textarea name="notes" maxlength="1500" rows="3"></textarea></label>
+      <p id="recordFeedback" role="alert"></p>
+      <div class="bar"><button class="primary" type="submit">Save blueprint</button><button id="archive" type="button" hidden>Archive record</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

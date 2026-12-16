@@ -58,9 +58,9 @@ function actionsFor(order, member) {
 }
 
 function present(row, member) {
-    const { corporation, history, ...order } = row;
+    const { corporation, history, combined_reserved, ...order } = row;
     const actions = actionsFor(row, member).map(({ label, next }) => ({ label, next }));
-    return { ...order, plan: JSON.parse(order.plan), batches: JSON.parse(order.batches), reserved: JSON.parse(order.reserved),
+    return { ...order, plan: JSON.parse(order.plan), batches: JSON.parse(order.batches), reserved: JSON.parse(combined_reserved ?? order.reserved),
         actual: JSON.parse(order.actual), history: JSON.parse(history), actions };
 }
 
@@ -82,16 +82,16 @@ export async function board(db, member, knownVersion) {
     const version = [member.corporation, member.pilot, member.manager, row?.version ?? 0].join("-");
     if (knownVersion === version) return { version };
     const { results } = await db.prepare(
-        "SELECT * FROM orders WHERE corporation = ? ORDER BY due, id"
+        "SELECT * FROM orders_with_allocations WHERE corporation = ? ORDER BY due, id"
     ).bind(member.corporation).all();
     return { version, member, orders: results.map(row => present(row, member)) };
 }
 
 async function find(db, corporation, id) {
-    return db.prepare("SELECT * FROM orders WHERE corporation = ? AND id = ?").bind(corporation, id).first();
+    return db.prepare("SELECT * FROM orders_with_allocations WHERE corporation = ? AND id = ?").bind(corporation, id).first();
 }
 
-export async function createOrder(db, member, input) {
+export async function prepareOrder(db, member, input) {
     const id = field(input.id, "request ID", 36);
     if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)) throw new Problem(400, "Invalid request ID.");
     const item = field(input.item, "item", 100);
@@ -106,11 +106,22 @@ export async function createOrder(db, member, input) {
     const date = new Date(due);
     if (!Number.isFinite(date.valueOf()) || date.toISOString() !== due) throw new Problem(400, "Invalid UTC deadline.");
     const plan = JSON.stringify(await orderPlan(db,member,input.plan));
-    await db.prepare(`
+    return { id, item, quantity, pickup, destination, due, notes, plan };
+}
+
+export function insertOrder(db, member, order, condition = "1", args = []) {
+    const { id, item, quantity, pickup, destination, due, notes, plan } = order;
+    return db.prepare(`
         INSERT INTO orders(corporation,id,item,quantity,pickup,destination,due,notes,requester,requestedBy,status,history,plan)
-        VALUES (?,?,?,?,?,?,?,?,?,?,'REQUESTED',?,?) ON CONFLICT (corporation,id) DO NOTHING
+        SELECT ?,?,?,?,?,?,?,?,?,?,'REQUESTED',?,? WHERE ${condition} ON CONFLICT (corporation,id) DO NOTHING
     `).bind(member.corporation, id, item, quantity, pickup, destination, due, notes,
-        member.pilot, member.name, JSON.stringify([event(member, "Requested")]),plan).run();
+        member.pilot, member.name, JSON.stringify([event(member, "Requested")]),plan,...args);
+}
+
+export async function createOrder(db, member, input) {
+    const order = await prepareOrder(db, member, input);
+    const { id, item, quantity, pickup, destination, due, notes, plan } = order;
+    await insertOrder(db, member, order).run();
     const row = await find(db, member.corporation, id);
     if (row.requester !== member.pilot || row.item !== item || row.quantity !== quantity ||
         row.pickup !== pickup || row.destination !== destination || row.due !== due || row.notes !== notes || row.plan !== plan) {
@@ -151,5 +162,5 @@ export async function changeOrder(db, member, id, input) {
         pool||"",pool||"",member.pilot,new Date().toISOString()).first();
     if (!updated && pool) throw new Problem(409,"Check pool eligibility, capacity and the latest order status.");
     if (!updated) throw conflict;
-    return present(updated, member);
+    return present(await find(db, member.corporation, id), member);
 }

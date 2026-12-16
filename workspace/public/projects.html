@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Corporate Projects · NWMIN</title>
+  <link rel="stylesheet" href="/style.css"><script type="module" src="/projects.js"></script>
+</head>
+<body>
+  <header><div class="wrap bar"><div class="brand"><span class="mark" aria-hidden="true"></span> NWMIN</div>
+    <a href="/">Command Center</a><a href="/?view=orders">Order board</a><a href="/production-planner.html">Production Planner</a><a href="/projects.html?view=departments">Departments</a></div></header>
+  <main id="corporateProjects" class="wrap">
+    <div class="title bar"><h1 id="projectTitle">Corporate Projects</h1><a id="allProjects" href="/projects.html" hidden>All projects</a></div>
+    <p id="projectFeedback" role="status"></p>
+    <section id="projectIndex" hidden>
+      <div class="bar"><button class="primary" id="newProject">New project</button><label>Status <select id="projectFilter"></select></label></div>
+      <div id="projectRows" class="table-scroll"></div><button id="moreProjects" type="button" hidden>More projects</button>
+    </section>
+    <div id="projectDetail" hidden>
+      <div id="projectActions" class="bar"></div>
+      <nav id="projectViews" class="bar" aria-label="Project detail views"></nav>
+      <section data-project-view="Overview" id="projectOverview"></section>
+      <section data-project-view="Production plan" id="projectPlan"></section>
+      <section data-project-view="Resources" id="projectResources"></section>
+      <section data-project-view="Allocations" id="projectAllocations"></section>
+      <section data-project-view="Tasks" id="projectTasks"></section>
+      <section data-project-view="Dependencies" id="projectDependencies"></section>
+      <section data-project-view="Work orders" id="projectOrders"></section>
+      <section data-project-view="Coordination" id="projectCoordination"></section>
+      <section data-project-view="Budget and costs" id="projectCosts"></section>
+      <section data-project-view="Activity" id="projectActivity"></section>
+    </div>
+    <section id="departmentWorkload" hidden></section>
+  </main>
+  <dialog id="projectEditor">
+    <form id="projectEditorForm"><h2 id="projectEditorTitle"></h2><div id="projectFields"></div>
+      <p id="projectEditorFeedback" role="alert"></p>
+      <div class="bar"><button class="primary" type="submit" id="projectEditorSubmit">Save</button><button type="button" id="closeProjectEditor">Close</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Production Planner · NWMIN</title>
+  <link rel="stylesheet" href="/style.css"><script type="module" src="/production-planner.js"></script>
+</head>
+<body>
+  <header><div class="wrap bar"><div class="brand"><span class="mark" aria-hidden="true"></span> NWMIN</div>
+    <a href="/">Command Center</a><a href="/?view=orders">Order board</a><a href="/blueprints.html">Blueprint Library</a><a href="/projects.html">Corporate Projects</a></div></header>
+  <main id="productionPlanner" class="wrap">
+    <div class="title"><h1>Production Planner</h1></div>
+    <section>
+      <form id="itemSearch" class="bar">
+        <label>Find an EVE item<input name="query" type="search" required maxlength="256" placeholder="Name prefix or type ID"></label>
+        <button>Find item</button>
+      </form>
+      <form id="planForm" class="bar">
+        <label>Target item<select name="typeId" required><option value="">Find an item first</option></select></label>
+        <label>Quantity<input name="quantity" type="number" min="1" max="9007199254740991" value="1" required></label>
+        <label>Default sourcing<select name="strategy"><option value="produce">Produce internally</option><option value="purchase">Purchase externally</option><option value="inventory">Inventory only</option><option value="terminal">Treat as terminal</option></select></label>
+        <label>Assumed ME (%)<input name="me" type="number" min="0" max="10" value="0" required></label>
+        <label><input name="stock" type="checkbox" checked> Use available stock</label>
+        <label><input name="advancedJobs" type="checkbox" checked> Propose jobs and estimate costs</label>
+        <button class="primary">Calculate plan</button>
+        <button id="resetOverrides" type="button" hidden>Reset sourcing overrides</button>
+      </form>
+      <details><summary>Job and costing parameters</summary>
+        <div id="advancedOptions" class="bar">
+          <label>Manufacturing facility<select id="manufacturingFacility"></select></label>
+          <label>Reaction facility<select id="reactionFacility"></select></label>
+          <label>Manufacturing pool<input id="manufacturingPool" maxlength="80" placeholder="Optional exact pool name"></label>
+          <label>Reaction pool<input id="reactionPool" maxlength="80" placeholder="Optional exact pool name"></label>
+          <label>Maximum runs per job<input id="maximumRuns" type="number" min="1" max="1000000" value="1000000"></label>
+          <label>Assumed TE (%)<input id="assumedTE" type="number" min="0" max="20" value="0"></label>
+          <label>Industry level<input id="industrySkill" type="number" min="0" max="5" value="0"></label>
+          <label>Advanced Industry level<input id="advancedIndustrySkill" type="number" min="0" max="5" value="0"></label>
+          <label>Reactions level<input id="reactionsSkill" type="number" min="0" max="5" value="0"></label>
+          <label>Procurement price method<select id="priceMethod"><option value="manual">Manual</option><option value="marketSell">Market sell prices (asks)</option><option value="marketBuy">Market buy prices (bids)</option><option value="esiAverage">ESI average</option><option value="esiAdjusted">ESI adjusted</option></select></label>
+          <label>Market region ID<input id="marketRegion" type="number" min="1" max="2147483647" placeholder="10000002 for The Forge"></label>
+          <label>Quote type ID<input id="marketType" type="number" min="1" max="2147483647" placeholder="Defaults to target"></label>
+          <label>Stock valuation<select id="inventoryBasis"><option value="replacement">Replacement value</option><option value="acquisition">Acquisition cost</option></select></label>
+          <label>Unit selling price (ISK)<input id="salePrice" inputmode="decimal"></label>
+          <label>Assumed sales tax (%)<input id="salesTax" inputmode="decimal" placeholder="Required for profitability"></label>
+          <label>Broker fee (%)<input id="brokerFee" inputmode="decimal" value="0"></label>
+          <label>Other expenses (ISK)<input id="extraExpenses" inputmode="decimal" value="0"></label>
+          <label>Blueprint sourcing cost (ISK)<input id="blueprintSourcingCost" inputmode="decimal" placeholder="Enter 0 if covered separately"></label>
+          <label>Manufacturing SCI (optional fraction)<input id="manufacturingIndex" inputmode="decimal" placeholder="0.05 for 5%"></label>
+          <label>Reaction SCI (optional fraction)<input id="reactionIndex" inputmode="decimal" placeholder="0.05 for 5%"></label>
+          <label><input id="cloneAlpha" type="checkbox"> Alpha clone installation tax</label>
+          <label><input id="allowStale" type="checkbox"> Allow stale ESI data</label>
+        </div>
+        <label>Price inputs (ISK). One row per item in the order shown below. Leave unavailable prices blank.
+          <textarea id="jobPrices" rows="5" placeholder="Type ID, manual, buy bid, sell ask, acquisition, replacement, adjusted"></textarea>
+        </label>
+        <div class="bar"><button type="button" id="refreshReference">Refresh ESI reference data</button><span id="referenceStatus" role="status"></span></div>
+        <div class="bar"><button type="button" id="refreshMarket">Refresh regional quote</button><span id="marketStatus" role="status"></span></div>
+      </details>
+      <details id="facilityManager" hidden><summary>Manage facility profiles</summary>
+        <form id="facilityForm">
+          <label>Edit existing<select name="existing"></select></label>
+          <div class="bar">
+            <label>Name<input name="name" required maxlength="100"></label>
+            <label>Structure type<input name="structureType" required maxlength="100"></label>
+            <label>Solar system ID<input name="systemId" type="number" min="1" max="2147483647" required></label>
+            <label>Security<select name="security"><option value="starter">Starter space</option><option value="high">High</option><option value="low">Low</option><option value="null">Null</option><option value="wormhole">Wormhole</option></select></label>
+            <label><input name="operational" type="checkbox" checked> Operational</label>
+            <label><input name="capital" type="checkbox"> Capital construction supported</label>
+            <label><input name="supercapital" type="checkbox"> Sovereign supercapital service confirmed</label>
+          </div>
+          <div id="facilityActivities"></div>
+          <label>Scoped rig rules. One row per rule with name, activity, blueprint IDs separated by spaces, base ME %, base TE %, security multiplier.
+            <textarea name="rigs" rows="3" placeholder="Ship rig, manufacturing, 691, 2, 0, 1.9"></textarea>
+          </label>
+          <button type="submit">Save manual profile</button><p id="facilityFeedback" role="status"></p>
+        </form>
+      </details>
+      <p id="planStatus" role="status"></p>
+    </section>
+    <div id="planResult" hidden>
+      <section><div class="bar"><h2 id="planTitle"></h2><button type="button" id="createProject">Create project draft</button></div><p id="planSummary"></p>
+        <details id="planWarnings" hidden><summary>Warnings</summary><ul></ul></details>
+        <details><summary>Calculation assumptions</summary><ul id="planAssumptions"></ul></details>
+      </section>
+      <nav id="planningViews" class="bar" aria-label="Production plan views"></nav>
+      <section data-view="Dependencies"><h2>Production dependencies</h2><div id="planTree"></div></section>
+      <section data-view="Materials"><h2>Consolidated requirements</h2><div id="planRequirements" class="table-scroll"></div>
+        <h2>Surplus and required skills</h2><ul id="planSurplus"></ul><ul id="planSkills"></ul></section>
+      <section data-view="Jobs"><h2>Proposed jobs</h2><div id="advancedJobs"></div><h2>Manufacturing and reactions</h2><div id="planProduction"></div></section>
+      <section data-view="Blueprints"><h2>Blueprint utilization</h2><div id="advancedBlueprints"></div></section>
+      <section data-view="Facilities and producers"><h2>Facilities and producers</h2><div id="advancedCapacity"></div></section>
+      <section data-view="Schedule"><h2>Production schedule</h2><div id="advancedSchedule"></div></section>
+      <section data-view="Costs"><h2>Cost breakdown</h2><div id="advancedCosts"></div></section>
+      <section data-view="Profitability"><h2>Estimated profitability</h2><div id="advancedProfit"></div></section>
+      <section data-view="Make or buy"><h2>Make-or-buy comparison</h2><div id="advancedCompare"></div></section>
+    </div>
+  </main>
+  <dialog id="projectDraft">
+    <form id="projectDraftForm"><h2>Create project draft</h2>
+      <p>The server recalculates these planner inputs against the current catalog and stock before saving revision 1.</p>
+      <label>Project name<input name="name" maxlength="120" required></label>
+      <p id="projectDraftFeedback" role="alert"></p>
+      <div class="bar"><button class="primary" type="submit">Create draft</button><button type="button" id="dismissProjectDraft">Cancel</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

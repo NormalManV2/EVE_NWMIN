@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Operations · NWMIN</title>
+  <title>WINTERCORE · Industrial Command Center</title>
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
 </head>
@@ -30,10 +30,26 @@
       </div>
     </section>
     <div id="notice" role="alert" hidden></div>
+    <nav id="workspaceNavigation" class="workspace-navigation" aria-label="Corporation workspace" hidden>
+      <a href="/">Command Center</a><a href="/projects.html">Corporate Projects</a><a href="/?view=orders">Work Orders</a>
+      <a href="/production-planner.html">Production Planner</a><a href="/blueprints.html">Blueprint Library</a>
+      <a href="/?view=stock">Corporate Stock</a><a href="/producers.html">Producers</a>
+      <a href="/projects.html?view=departments">Departments</a>
+    </nav>
+    <section id="commandCenter" hidden>
+      <div class="command-heading">
+        <div><p class="eyebrow">WINTERCORE</p><h1>Industrial Command Center</h1></div>
+        <button id="commandRefresh" type="button">Refresh</button>
+      </div>
+      <p id="commandSync" role="status"></p>
+      <div id="commandMetrics" class="command-metrics" aria-label="Corporation metrics"></div>
+      <nav id="commandViews" class="command-views" aria-label="Command Center sections"></nav>
+      <div id="commandContent"></div>
+    </section>
     <section id="board" hidden>
       <div class="bar title">
         <div><div class="eyebrow" id="sync" role="status"></div><h1>Operations</h1></div>
-        <div class="bar"><a href="/producers.html">Producers program</a><button id="inventory">Stock</button><button id="refresh">Refresh</button><button class="primary" id="create">+ New order</button></div>
+        <div class="bar"><a href="/projects.html">Corporate Projects</a><a href="/production-planner.html">Production Planner</a><a href="/blueprints.html">Blueprint Library</a><a href="/producers.html">Producers program</a><button id="inventory">Stock</button><button id="refresh">Refresh</button><button class="primary" id="create">+ New order</button></div>
       </div>
       <nav id="filters" aria-label="Filter orders"></nav>
       <div class="bar listhead">
@@ -49,7 +65,8 @@
       <label>Work type<select name="kind"></select></label>
       <label>Required dispatch pool<select name="pool"></select></label>
       <div id="jobFields"></div>
-      <label>Item or build<input name="item" required maxlength="100" placeholder="Retriever"></label>
+      <label>Item or build<input name="item" required maxlength="100" placeholder="Retriever" list="orderItemSuggestions"></label>
+      <datalist id="orderItemSuggestions"></datalist>
       <div class="fields">
         <label>Quantity<input name="quantity" required type="number" min="1" max="999999999" value="1"></label>
         <label>Deadline (UTC)<input name="due" required type="datetime-local"></label>
@@ -78,7 +95,8 @@
   <dialog id="warehouse"><div class="bar"><h2>Corporation stock</h2><button class="close">Close</button></div>
     <div id="balances"></div><form id="stockForm"><label>Material<input name="item" required maxlength="100"></label>
     <label>Count on hand<input name="quantity" type="number" min="0" max="999999999" required></label>
-    <button>Save count</button></form><p role="alert"></p></dialog>
+    <label>Adjustment reason<input name="reason" maxlength="600" required></label>
+    <button>Save count</button></form><details id="stockHistory"><summary>Stock adjustment history</summary><div></div></details><p role="alert"></p></dialog>
   <dialog id="ledger"><div class="bar"><h2>Actual job amounts</h2><button class="close">Close</button></div>
     <form id="actualForm"><div id="actualFields"></div><button>Save actuals</button><p role="alert"></p></form></dialog>
 </body>

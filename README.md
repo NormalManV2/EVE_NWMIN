@@ -2,6 +2,8 @@
 
 The 2.0 preview adds a shared corporation order board to the Windows desktop application and a browser workspace. The desktop app also includes moon-mining audits, inventory appraisal, production estimates, and hauling plans. The audit has a Java 21 command-line interface.
 
+See [WINTERCORE engineering progress](docs/WINTERCORE.md) for the implementation baseline and current milestones.
+
 ## Corporation workspace
 
 1. Open **Corporation** in the Windows app. The default URL is [nwmin.normalplugins.com](https://nwmin.normalplugins.com).

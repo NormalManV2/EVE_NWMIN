@@ -4,6 +4,10 @@ const login = byId("login");
 const editor = byId("editor");
 const detail = byId("detail");
 const form = byId("orderForm");
+const workspaceQuery = new URLSearchParams(location.search);
+const showBoard = ["orders", "stock"].includes(workspaceQuery.get("view")) || workspaceQuery.has("order");
+let initialBoardView = true;
+let closeCommandCenter = () => {};
 const labels = {
     REQUESTED: "Requested", APPROVED: "Approved", PRODUCTION: "In production",
     READY: "Ready for pickup", TRANSIT: "In transit", DELIVERED: "Delivered",
@@ -44,11 +48,13 @@ function notice(message) {
 }
 
 function signedOut() {
+    closeCommandCenter();
     data = null;
     for (const modal of document.querySelectorAll("dialog[open]")) modal.close();
     form.reset();
     byId("search").value = "";
     byId("board").hidden = byId("account").hidden = true;
+    byId("commandCenter").hidden = byId("workspaceNavigation").hidden = true;
     login.hidden = false;
     byId("orders").replaceChildren();
 }
@@ -66,6 +72,33 @@ async function api(path, payload) {
     return response.json();
 }
 
+const orderItem = form.elements.namedItem("item");
+const orderItemSuggestions = byId("orderItemSuggestions");
+let itemTimer;
+let itemSearch = 0;
+orderItem.addEventListener("input", () => {
+    clearTimeout(itemTimer);
+    const search = ++itemSearch;
+    orderItemSuggestions.replaceChildren();
+    const query = orderItem.value.trim();
+    if (query.length < 2) return;
+    itemTimer = setTimeout(async () => {
+        try {
+            const { items } = await api("items?q=" + encodeURIComponent(query));
+            if (search !== itemSearch || !editor.open || orderItem.value.trim() !== query) return;
+            const names = new Set(items.map(item => item.name).filter(name => name.length <= orderItem.maxLength));
+            orderItemSuggestions.replaceChildren(...[...names].map(name => new Option(name, name)));
+        } catch {
+            // The order field also accepts free text when catalog lookup is unavailable.
+        }
+    }, 250);
+});
+editor.addEventListener("close", () => {
+    clearTimeout(itemTimer);
+    itemSearch++;
+    orderItemSuggestions.replaceChildren();
+});
+
 async function refresh() {
     const version = ++sequence;
     try {
@@ -73,12 +106,22 @@ async function refresh() {
         if (version !== sequence) return;
         if (board.orders) data = board;
         login.hidden = true;
-        byId("board").hidden = byId("account").hidden = false;
+        byId("board").hidden = byId("account").hidden = byId("workspaceNavigation").hidden = false;
         byId("pilot").textContent = data.member.name + (data.member.manager ? " · Manager" : " · Member");
         byId("sync").textContent = "Synced " + new Date().toISOString().slice(11, 19) + " UTC";
         notice("");
         render();
         if (board.orders && detail.open) showDetail(data.orders.find(order => order.id === selected));
+        if (initialBoardView) {
+            initialBoardView = false;
+            if (workspaceQuery.get("view") === "stock") byId("inventory").click();
+            const id = workspaceQuery.get("order");
+            const order = id && data.orders.find(row => row.id === id);
+            if (order) {
+                if (!active(order)) { filter = "History"; render(); }
+                showDetail(order);
+            } else if (id) notice("This work order is unavailable.");
+        }
     } catch (error) {
         if (version !== sequence || error.status === 401) return;
         byId("sync").textContent = "Offline · Showing last sync";
@@ -249,6 +292,16 @@ if (["localhost", "127.0.0.1"].includes(location.hostname) && (await fetch("/api
     byId("preview").hidden = byId("memberLogin").hidden = false;
     byId("signin").textContent = "Preview as manager";
 }
-refresh();
-setInterval(() => { if (!document.hidden && login.hidden) refresh(); }, 30000);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+if (showBoard) {
+    document.title = "Operations · NWMIN";
+    refresh();
+    setInterval(() => { if (!document.hidden && login.hidden) refresh(); }, 30000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+} else {
+    const { openCommandCenter } = await import("./command-center.js");
+    closeCommandCenter = openCommandCenter(api, member => {
+        login.hidden = true;
+        byId("commandCenter").hidden = byId("workspaceNavigation").hidden = byId("account").hidden = false;
+        byId("pilot").textContent = member.name + (member.manager ? " · Manager" : " · Member");
+    }, notice);
+}

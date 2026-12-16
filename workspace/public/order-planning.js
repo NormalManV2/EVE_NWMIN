@@ -109,7 +109,8 @@ export function setupAccounting(api,refresh,getMember){
     async function loadStock(){
         counts=await api("stock");
         el("balances").replaceChildren();
-        for(const s of counts) line(el("balances"),s.item+" · on hand "+s.quantity+" · free "+s.available);
+        for(const s of counts) line(el("balances"),s.item+" · on hand "+s.quantity+" · free "+s.available+
+            " · project holds "+s.projectReserved+" · work order holds "+s.orderReserved);
         if(!counts.length) line(el("balances"),"No stock recorded.");
         el("stockForm").hidden=!getMember().manager;
     }
@@ -123,11 +124,22 @@ export function setupAccounting(api,refresh,getMember){
         e.preventDefault();
         const f=e.currentTarget.elements,item=f.namedItem("item").value.trim();
         try{
-            await api("stock",{item,quantity:Number(f.quantity.value),previous:counts.find(s=>s.item.toLowerCase()===item.toLowerCase())?.quantity??0});
+            await api("stock",{item,quantity:Number(f.quantity.value),reason:f.reason.value,
+                previous:counts.find(s=>s.item.toLowerCase()===item.toLowerCase())?.quantity??0});
             await loadStock();
             el("stockForm").reset();
             el("warehouse").querySelector("[role=alert]").textContent="";
         }catch(error){el("warehouse").querySelector("[role=alert]").textContent=error.message;await loadStock();}
+    };
+    el("stockHistory").ontoggle=async()=>{
+        if(!el("stockHistory").open)return;
+        const list=el("stockHistory").querySelector("div");
+        list.replaceChildren();
+        try{
+            const entries=await api("stock/history");
+            for(const entry of entries)line(list,`${entry.item} · ${entry.previous} → ${entry.quantity} · ${entry.actor} · ${entry.reason} · ${entry.at}`);
+            if(!entries.length)line(list,"No adjustments recorded.");
+        }catch(error){line(list,error.message);}
     };
     el("actualForm").onsubmit=async e=>{
         e.preventDefault();

@@ -3,9 +3,21 @@ import { assignProducer, availability, createPool, leaveProgram, program, savePr
 import { accountOrder, stockLevel } from "./job-planning.js";
 import { board, changeOrder, createOrder } from "./orders.js";
 import { body, json, Problem } from "./http.js";
+import { itemCatalog } from "./item-catalog.js";
+import { blueprintRoutes } from "./blueprint-routes.js";
+import { calculateProduction, PlanningError } from "./production-planner.js";
+import { productionData } from "./production-data.js";
+import { advancedProduction } from "./advanced-production.js";
+import { facilities, saveFacility } from "./production-facilities.js";
+import { referenceStatus, refreshReference } from "./industry-cache.js";
+import { refreshMarketQuote } from "./industry-market.js";
+import { projectRoutes } from "./project-routes.js";
+import { departments, saveDepartment, workload } from "./coordination-departments.js";
+import { commandSection } from "./command-center.js";
 
 async function route(request, env, preview) {
-    const { origin, pathname } = new URL(request.url);
+    const url = new URL(request.url);
+    const { origin, pathname } = url;
     const method = request.method;
     if (!preview && env.PUBLIC_ORIGIN !== origin) throw new Problem(403, "Check the workspace URL.");
     if (method === "POST" && request.headers.get("Origin") && request.headers.get("Origin") !== origin) {
@@ -17,9 +29,47 @@ async function route(request, env, preview) {
         return json({ token: await redeem(env, (await body(request)).code) });
     }
     const { session, member } = await authenticate(request, env, preview);
+    if (method === "GET" && /^\/api\/command-center(?:\/[a-z]+)?$/.test(pathname)) return json(await commandSection(env.DB, member, url));
+    if (/^\/api\/projects(?:\/|$)/.test(pathname)) return projectRoutes(request, url, env.DB, member, preview ? null : corporationOf);
+    if (method === "GET" && pathname === "/api/coordination/departments") return json(await departments(env.DB, member.corporation));
+    if (method === "GET" && pathname === "/api/coordination/workload") return json(await workload(env.DB, member));
+    const departmentPath = pathname.match(/^\/api\/coordination\/departments\/([a-z0-9-]+)$/);
+    if (method === "POST" && departmentPath) {
+        return json(await saveDepartment(env.DB, member, departmentPath[1], await body(request, 8000), preview ? null : corporationOf));
+    }
+    if (method === "POST" && pathname === "/api/production-plan") {
+        const input = await body(request, 65536);
+        return json(input.advanced === undefined ? await calculateProduction(productionData(env.DB, member.corporation), input) :
+            await advancedProduction(env.DB, member, input));
+    }
+    if (method === "GET" && pathname === "/api/production-facilities") {
+        return json({ items: await facilities(env.DB, member.corporation), manager: member.manager });
+    }
+    if (method === "POST" && /^\/api\/production-facilities(?:\/[^/]+)?$/.test(pathname)) {
+        if (!member.manager) throw new Problem(403, "A workspace manager is required.");
+        const id = pathname.split("/")[3];
+        return json(await saveFacility(env.DB, member, await body(request, 32768), id), id ? 200 : 201);
+    }
+    if (method === "GET" && pathname === "/api/industry-reference") return json(await referenceStatus(env.DB));
+    if (method === "POST" && pathname === "/api/industry-reference/refresh") return json(await refreshReference(env.DB));
+    if (method === "POST" && pathname === "/api/industry-reference/market-quote") {
+        const input = await body(request);
+        return json(await refreshMarketQuote(env.DB, input.regionId, input.typeId));
+    }
+    if (/^\/api\/(blueprints|blueprint-inventory)(\/|$)/.test(pathname)) {
+        return blueprintRoutes(request, url, env.DB, member, preview ? null : corporationOf);
+    }
+    if (method === "GET" && pathname === "/api/items") {
+        return json(await itemCatalog(env.DB, new URL(request.url).searchParams));
+    }
     if (method==="GET" && pathname==="/api/stock") {
-        const {results}=await env.DB.prepare("SELECT item,quantity,available FROM stock_balance WHERE corporation=? ORDER BY item")
+        const {results}=await env.DB.prepare("SELECT item,quantity,available,project_reserved AS projectReserved,order_reserved AS orderReserved FROM stock_balance WHERE corporation=? ORDER BY item")
             .bind(member.corporation).all();
+        return json(results);
+    }
+    if (method === "GET" && pathname === "/api/stock/history") {
+        const { results } = await env.DB.prepare(`SELECT item,previous,quantity,actor_name AS actor,reason,at
+            FROM stock_adjustment_history WHERE corporation=? ORDER BY sequence DESC LIMIT 50`).bind(member.corporation).all();
         return json(results);
     }
     if (method === "GET" && pathname === "/api/producers") {
@@ -58,6 +108,10 @@ export async function handle(request, env, preview = false) {
     try {
         return await route(request, env, preview);
     } catch (error) {
+        if (error instanceof PlanningError) return json({ complete: false, error: error.message, issues: [error.issue] }, error.status);
+        if (/blueprint has committed capacity|stock below commitments/i.test(error.message)) {
+            return json({ error: "This adjustment conflicts with recorded commitments. Reconcile existing allocations first." }, 409);
+        }
         const known = error instanceof Problem;
         const status = known ? error.status : 500;
         const message = known ? error.message : "Workspace unavailable. Please try again.";
