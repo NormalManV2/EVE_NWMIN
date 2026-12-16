@@ -60,3 +60,7 @@ Continue using the Stock count with a specific receipt reason and the producing 
 Hosted acceptance must provision distinct credentials and a staging D1 database, verify live EVE sign-in and corporation membership revocation, repeat resource races and production settlement, check desktop and browser latency and capacity limits, and rehearse migration rollback with the currently deployed Worker version identified. Production still requires explicit approval, a recovery bookmark, a compatible Worker rollout, and acceptance evidence. [Staging and deployment runbook](deployment.md)
 
 Next milestone is controlled staging deployment and operational acceptance testing, subject to explicit authorization. Centralized ESI Synchronization and Corporate Asset Integration follows MVP acceptance.
+
+### Staging preflight follow-up
+
+GitHub Actions passed on merged `master` commit `9f24009b59ca60eac147e0df5d8cfdeab8a3e9b8`, whose tree matches the locally tested commit. The production Worker version was identified from deployment metadata. The staging Worker and D1 database still need provisioning. PERF-02 remains blocked on hosted workload measurements. OPS-02 remains blocked on staging infrastructure, live OAuth and operational acceptance. Production release is blocked. [Staging preflight evidence](staging-acceptance.md) · [Successful CI run](https://github.com/NormalManV2/EVE_NWMIN/actions/runs/49924918935)
