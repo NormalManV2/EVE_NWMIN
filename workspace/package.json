@@ -1,0 +1,20 @@
+{
+  "name": "evenwmin-workspace",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "dev": "wrangler d1 migrations apply DB --local && wrangler dev src/preview.js --local --ip 127.0.0.1 --port 8787 --no-infer-origin-from-routes",
+    "test": "node --test",
+    "check": "wrangler deploy --dry-run"
+  },
+  "devDependencies": {
+    "wrangler": "4.173.1"
+  },
+  "dependencies": {
+    "jose": "6.3.1"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "evenwmin-workspace",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-06-01",
+  "workers_dev": false,
+  "routes": [
+    { "pattern": "nwmin.normalplugins.com", "custom_domain": true }
+  ],
+  "vars": { "PUBLIC_ORIGIN": "https://nwmin.normalplugins.com" },
+  "assets": { "directory": "./public" },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "evenwmin",
+      "database_id": "ce8c1512-fad5-4040-8067-9029e6e1965a"
+    }
+  ]
+}

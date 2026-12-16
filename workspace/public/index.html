@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Operations · NWMIN</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header><div class="wrap bar">
+    <div class="brand"><span class="mark" aria-hidden="true"></span> NWMIN</div>
+    <span class="corp">Nuclear Winter Mining INC.</span>
+    <span id="preview" hidden>Local preview</span>
+    <div id="account" class="bar" hidden>
+      <span id="pilot"></span>
+      <button id="pair">Pair desktop</button>
+      <button id="logout" class="quiet">Sign out</button>
+    </div>
+  </div></header>
+  <main class="wrap">
+    <section id="login" hidden>
+      <div class="orbit" aria-hidden="true"></div>
+      <div class="intro">
+        <div class="eyebrow">Corporation workspace</div>
+        <h1>Industry<br>operations</h1>
+        <p>Request builds, claim shipments and track deliveries with your corporation.</p>
+        <a class="primary" id="signin" href="/auth/login">Sign in with EVE Online</a>
+        <a id="memberLogin" href="/auth/login?member" hidden>Preview as member</a>
+      </div>
+    </section>
+    <div id="notice" role="alert" hidden></div>
+    <section id="board" hidden>
+      <div class="bar title">
+        <div><div class="eyebrow" id="sync" role="status"></div><h1>Operations</h1></div>
+        <div class="bar"><a href="/producers.html">Producers program</a><button id="inventory">Stock</button><button id="refresh">Refresh</button><button class="primary" id="create">+ New order</button></div>
+      </div>
+      <nav id="filters" aria-label="Filter orders"></nav>
+      <div class="bar listhead">
+        <h2 id="listTitle">Active orders</h2>
+        <input type="search" id="search" placeholder="Search orders" aria-label="Search orders, pilots and locations">
+      </div>
+      <div id="orders"></div>
+    </section>
+  </main>
+  <dialog id="editor" aria-labelledby="formTitle">
+    <form id="orderForm">
+      <div class="bar"><h2 id="formTitle">New order</h2><button class="quiet close" type="button">Close</button></div>
+      <label>Work type<select name="kind"></select></label>
+      <label>Required dispatch pool<select name="pool"></select></label>
+      <div id="jobFields"></div>
+      <label>Item or build<input name="item" required maxlength="100" placeholder="Retriever"></label>
+      <div class="fields">
+        <label>Quantity<input name="quantity" required type="number" min="1" max="999999999" value="1"></label>
+        <label>Deadline (UTC)<input name="due" required type="datetime-local"></label>
+      </div>
+      <label>Pickup location<input name="pickup" required maxlength="100"></label>
+      <label>Destination<input name="destination" required maxlength="100"></label>
+      <label>Notes (optional)<textarea name="notes" maxlength="500" rows="3"></textarea></label>
+      <details><summary>Materials and original estimate</summary>
+        <label>Total required materials · item and quantity per line<textarea name="materials" placeholder="Tritanium 1000"></textarea></label>
+        <div id="estimate"></div>
+      </details>
+      <p role="alert"></p><button class="primary" type="submit">Submit request</button>
+    </form>
+  </dialog>
+  <dialog id="detail" aria-labelledby="detailTitle">
+    <div class="bar"><h2 id="detailTitle"></h2><button class="quiet close">Close</button></div>
+    <div id="summary"></div><div id="actions"></div><p role="alert"></p>
+  </dialog>
+  <dialog id="pairing" aria-labelledby="pairTitle">
+    <div class="bar"><h2 id="pairTitle">Pair desktop</h2><button class="quiet close">Close</button></div>
+    <p>Open Corporation in the desktop app. Enter this workspace URL and paste the one-time code within 90 seconds.</p>
+    <label>Workspace URL<input readonly id="url"></label>
+    <label>Desktop code<input readonly id="code"></label>
+    <button id="copy" class="primary">Copy code</button>
+  </dialog>
+  <dialog id="warehouse"><div class="bar"><h2>Corporation stock</h2><button class="close">Close</button></div>
+    <div id="balances"></div><form id="stockForm"><label>Material<input name="item" required maxlength="100"></label>
+    <label>Count on hand<input name="quantity" type="number" min="0" max="999999999" required></label>
+    <button>Save count</button></form><p role="alert"></p></dialog>
+  <dialog id="ledger"><div class="bar"><h2>Actual job amounts</h2><button class="close">Close</button></div>
+    <form id="actualForm"><div id="actualFields"></div><button>Save actuals</button><p role="alert"></p></form></dialog>
+</body>
+</html>

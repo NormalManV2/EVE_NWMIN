@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Producers program · NWMIN</title>
+  <link rel="stylesheet" href="/style.css"><script type="module" src="/producers.js"></script>
+</head>
+<body>
+  <header><div class="wrap bar"><div class="brand"><span class="mark" aria-hidden="true"></span> NWMIN</div>
+    <a href="/">Order board</a><span id="identity"></span></div></header>
+  <main class="wrap" id="program">
+    <div class="title bar"><h1>Producers program</h1><button id="reload">Refresh</button></div>
+    <p id="feedback" role="status"></p>
+    <div id="content" hidden>
+      <section><h2>My participation</h2>
+        <p>Join to share your industry skill levels with corporation managers and accept work.</p>
+        <p id="profileStatus"></p>
+        <form id="profileForm"><label>My skills · one name and level (1–5) per line
+          <textarea id="skills" rows="5" placeholder="Industry 4&#10;Mass Production 3"></textarea></label>
+          <button class="primary" id="saveProfile">Join program</button>
+          <a id="import" href="/auth/producer-skills" hidden>Import active skills from EVE</a>
+          <button id="leave" type="button" hidden>Leave program</button>
+        </form>
+        <p id="importNote" hidden>Import replaces your profile with active Production, Science, Resource Processing and corporation pool skills, including PI and hauling requirements. Saving edits marks the profile as manual.</p>
+        <form id="availability" hidden><h3>Dispatch availability</h3>
+          <label>Base system<input id="base" required maxlength="100"></label>
+          <label>Concurrent job slots (0 to pause)<input id="slots" type="number" min="0" max="100" required></label>
+          <label>Available through (UTC)<input id="until" type="datetime-local" required></label><button>Update availability</button>
+        </form>
+      </section>
+      <section><h2>Industry pools</h2><div id="pools"></div></section>
+      <div id="management" hidden>
+        <section><h2>Create an industry pool</h2><form id="poolForm">
+          <label>Job family or blueprint<input id="poolName" maxlength="80" required placeholder="Retriever builders"></label>
+          <label>Minimum skills · one name and level per line<textarea id="requirements" rows="3" required placeholder="Industry 5"></textarea></label>
+          <button>Create pool</button>
+        </form></section>
+        <section><h2>Dispatch an order</h2><form id="assignment">
+          <label>Order to dispatch<select id="order" required></select></label>
+          <label>Industry pool<select id="pool" required></select></label>
+          <div id="readiness"></div>
+          <label>Filter by base system<input id="filterBase"></label>
+          <label>Minimum advertised free slots<input id="freeSlots" type="number" min="0" max="100" value="0"></label>
+          <label><input type="checkbox" id="throughDue"> Require availability through deadline</label>
+          <label>Eligible producer<select id="producer" required></select></label>
+          <label>Quantity to assign<input type="number" id="batchQuantity" min="1" required></label>
+          <button id="assign" class="primary">Assign work</button>
+        </form></section>
+        <section><h2>Opted-in producers</h2><div id="roster"></div></section>
+      </div>
+    </div>
+  </main>
+</body></html>
