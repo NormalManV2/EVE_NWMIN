@@ -76,6 +76,7 @@ final class CorporationPanel extends JPanel {
         setBorder(BorderFactory.createEmptyBorder(18, 20, 16, 20));
         pages.add(connectionForm(), "login");
         pages.add(orderBoard(), "board");
+        add(browserWorkspace(), BorderLayout.NORTH);
         add(pages, BorderLayout.CENTER);
         add(status, BorderLayout.SOUTH);
         addHierarchyListener(event -> {
@@ -87,6 +88,30 @@ final class CorporationPanel extends JPanel {
                 timer.stop();
             }
         });
+    }
+
+    private JPanel browserWorkspace() {
+        var workspace = new JPanel(new BorderLayout(0, 6));
+        workspace.setBorder(BorderFactory.createTitledBorder("Corporate workspace in your browser"));
+        workspace.add(new JLabel("Sign in with your NWMIN character. The desktop order board uses pairing."),
+                BorderLayout.NORTH);
+        var links = new JPanel(new GridLayout(0, 2, 8, 4));
+        links.add(workspaceShortcut("Industrial Command Center", "/"));
+        links.add(workspaceShortcut("Corporate Projects", "/projects.html"));
+        links.add(workspaceShortcut("Production Planner", "/production-planner.html"));
+        links.add(workspaceShortcut("Blueprint Library", "/blueprints.html"));
+        links.add(workspaceShortcut("Corporate Stock", "/?view=stock"));
+        links.add(workspaceShortcut("Work Orders", "/?view=orders"));
+        links.add(workspaceShortcut("Producers", "/producers.html"));
+        links.add(workspaceShortcut("Departmental coordination", "/projects.html?view=departments"));
+        workspace.add(links, BorderLayout.CENTER);
+        return workspace;
+    }
+
+    private JButton workspaceShortcut(String label, String path) {
+        var button = new JButton(label);
+        button.addActionListener(event -> openWorkspace(path));
+        return button;
     }
 
     private JPanel connectionForm() {

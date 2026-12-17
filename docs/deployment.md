@@ -2,18 +2,15 @@
 
 Use Java 21, the Gradle wrapper, Node.js 22.19 or later, and the Wrangler dependency in the workspace lockfile. Run `npm ci` in `workspace`. CI uses the lockfile, workspace tests, both Worker dry runs, and Java tests with loopback D1 for pairing. Local verification requires no Cloudflare or EVE credentials.
 
+Industrial Core Beta 1 uses application version `2.0.2-beta.1` and Windows MSI version `2.0.2`. Record the frozen commit, exact CI run and signed or unsigned status of the tested MSI in the [release checklist](release-checklist.md).
+
 ## Staging setup
 
-1. Use the separate D1 database named `evenwmin-staging` with the ignored `workspace/wrangler.staging.local.jsonc`. Compare the staging UUID against the Cloudflare dashboard and production configuration. The proposed origin is `https://workspace-nwmin.normalplugins.com`, using a Cloudflare Worker Custom Domain. Attaching that domain creates a DNS record and certificate and requires explicit rollout authorization. [Cloudflare Worker Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
-2. Register a separate EVE web application with the exact staging origin followed by `/auth/callback`. Enable the skill scope if staging will test skill imports. Keep desktop mining and production OAuth credentials separate. Use invited corporation pilots and a staging-specific `NWMIN_MANAGERS` list.
+1. Reuse the existing D1 database `evenwmin-staging` with the ignored `workspace/wrangler.staging.local.jsonc` and existing Worker Custom Domain `https://workspace-nwmin.normalplugins.com`. Compare the UUID and deployed binding in Cloudflare against the production exclusion before any write. [Cloudflare Worker Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
+2. Register a separate staging web application through the EVE Developer Portal with the exact callback `https://workspace-nwmin.normalplugins.com/auth/callback`. Enable `esi-skills.read_skills.v1` for the optional skill import. Keep desktop mining and production OAuth registrations separate. After approval, the operator enters the staging application ID, secret and comma-separated manager character IDs in the respective Wrangler prompts below. Keep those values out of chat, files, logs, and command arguments. [EVE Developer Portal](https://developers.eveonline.com/applications)
 3. Run workspace tests and both dry runs. Pass the explicit staging config on every later command. The validator checks the staging Worker identity, separate binding, Worker entry point and Workers origin. [Cloudflare Worker configuration](https://developers.cloudflare.com/workers/wrangler/configuration/) · [EVE SSO](https://developers.eveonline.com/docs/services/sso/)
 
-The one-time command below created the staging D1 database in `NukeCaps` with explicit approval. Confirm the billing tier and obtain approval for the staging UUID and custom origin before migrations or deployment. [Staging approval proposal and costs](staging-acceptance.md#approval-proposal)
-
-```powershell
-$env:CLOUDFLARE_ACCOUNT_ID = '03fe1d4ffea910a049b612c2642bf5ec'
-npx wrangler d1 create evenwmin-staging --config wrangler.staging.example.jsonc --update-config=false
-```
+Confirm the account is `NukeCaps` (`03fe1d4ffea910a049b612c2642bf5ec`). In the Cloudflare dashboard, record the Workers plan, remaining D1 daily or monthly row allowances, storage headroom, and CPU and request limits. Review headroom for both import attempts and staging seeds. Obtain separate approval for staging writes and any billing change. [Staging approval proposal and costs](staging-acceptance.md#approval-proposal)
 
 ```powershell
 npm ci
@@ -30,10 +27,31 @@ npx wrangler d1 migrations list DB --remote --config wrangler.staging.local.json
 npx wrangler d1 migrations apply DB --remote --config wrangler.staging.local.jsonc
 ```
 
-Obtain the item and blueprint JSON Lines files from one pinned official SDE release. Generate SQL with the workspace importer. Retain the release, build, source checksums, and checked row counts. Test activation locally first. With staging write approval, use the same explicit config for the import and verify the active release and recipe counts. Use synthetic or separately approved staging data. [Workspace import procedure](../workspace/README.md#load-the-shared-eve-item-catalog) · [Official EVE static data](https://developers.eveonline.com/docs/services/static-data/)
+Reuse `.wrangler/staging-preflight-sde/catalog.sql` after confirming its checksum and the source hashes in the staging report. The pinned release is `20261215T110706Z`, build `3844434`. With staging write approval and sufficient quota, import using the explicit config. Use only synthetic staging operational data. [Workspace import procedure](../workspace/README.md#load-the-shared-eve-item-catalog) · [Official EVE static data](https://developers.eveonline.com/docs/services/static-data/)
 
 ```powershell
+$sqlFile = '.wrangler/staging-preflight-sde/catalog.sql'
 npx wrangler d1 execute DB --remote --config wrangler.staging.local.jsonc --file $sqlFile
+```
+
+Run the following read checks against the staging binding. Expect 54,142 types, 5,164 blueprints, 19,331 activities, 66,015 entries and no foreign-key violations. Compare the installed trigger definitions with migrations `0010`, `0011` and `0013`, especially stock and blueprint guards, transfer and cancellation, and order settlement. After a quota-approved repeat import, compare the same snapshot and counts.
+
+```sql
+SELECT c.release, c.build, c.snapshot,
+    (SELECT count(*) FROM sde_types t WHERE t.snapshot = c.snapshot) AS types,
+    (SELECT count(*) FROM sde_blueprints b WHERE b.snapshot = c.snapshot) AS blueprints,
+    (SELECT count(*) FROM sde_blueprint_activities a WHERE a.snapshot = c.snapshot) AS activities,
+    (SELECT count(*) FROM sde_blueprint_entries e WHERE e.snapshot = c.snapshot) AS entries
+FROM sde_catalog c WHERE c.id = 1;
+PRAGMA quick_check;
+PRAGMA foreign_key_check;
+SELECT name, sql FROM sqlite_schema WHERE type = 'trigger'
+    AND tbl_name IN ('resource_allocations', 'orders', 'stock', 'corporate_blueprints', 'project_activity');
+```
+
+With separate staging candidate deployment and OAuth setup approval, deploy the frozen candidate and configure EVE sign-in via interactive prompts.
+
+```powershell
 npx wrangler deploy --config wrangler.staging.local.jsonc
 npx wrangler secret put EVE_CLIENT_ID --config wrangler.staging.local.jsonc
 npx wrangler secret put EVE_CLIENT_SECRET --config wrangler.staging.local.jsonc
@@ -52,7 +70,7 @@ Secret registration creates staging Worker versions. Include those version chang
 ## Production rollout and recovery
 
 1. Require explicit production approval after staging acceptance. Record the approved commit, currently running Worker version, migration set, database target, active SDE release, cutover window and responsible operator. Confirm recovery capability. Capture a D1 Time Travel bookmark or the available backup for the database storage version. Rehearse restoration on isolated data. [D1 Time Travel and backups](https://developers.cloudflare.com/d1/reference/time-travel/)
-2. Pause new commitments during schema and Worker cutover. Review pending migrations against the identified database. Apply authorized migrations before enabling routes that depend on them. Confirm schema health and the active SDE release before reopening writes. Verify role checks, pairing, stock and blueprint reservations, work order status and costs. [D1 migration behavior](https://developers.cloudflare.com/d1/reference/migrations/)
+2. Pause new commitments during schema and Worker cutover. Review pending migrations against the identified database. Apply authorized migrations, import or verify the approved SDE, and check schema integrity and active snapshot counts before deploying the approved Worker. Smoke-test HTTPS, EVE sign-in, desktop pairing, existing orders, stock and producers, and WINTERCORE views before reopening writes. [D1 migration behavior](https://developers.cloudflare.com/d1/reference/migrations/)
 3. For a Worker-only rollback, use an audited version that understands active allocation and proposal records. Representative legacy orders still settle after migrating. Older boards can omit transferred commitments from their UI. Migration `0013` guards legacy stock increases at the database boundary. The exact hosted version and rollback behavior still require rehearsal.
 4. For schema or data recovery, pause writes and reconcile post-bookmark commitments and financial changes before an authorized restore. A point-in-time restoration can discard subsequent writes. Record what must be replayed or reconciled, verify stock and copy-run totals, and reopen writes after smoke tests.
 

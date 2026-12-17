@@ -18,8 +18,8 @@ import java.util.Map;
 
 final class NwminBrand {
     static final String CORPORATION = "Nuclear Winter Mining INC";
-    static final String WORKSPACE = "EVE Industry Workspace";
-    static final String TITLE = CORPORATION + " | " + WORKSPACE;
+    static final String PRODUCT = "WINTERCORE";
+    static final String TITLE = PRODUCT + " | " + CORPORATION;
 
     private static final String PRIMARY = "#42B4FF";
     private static final String SECONDARY = "#145BFF";
@@ -78,7 +78,9 @@ final class NwminBrand {
         title.setForeground(Color.decode(OFFSET));
         title.setFont(title.getFont().deriveFont(Font.BOLD, 17f));
         banner.add(title, BorderLayout.CENTER);
-        var subtitle = new JLabel(WORKSPACE);
+        var version = NwminBrand.class.getPackage().getImplementationVersion();
+        var subtitle = new JLabel(PRODUCT + " " + (version == null
+                ? System.getProperty("wintercore.version", "development") : version));
         subtitle.setForeground(new Color(190, 208, 226));
         banner.add(subtitle, BorderLayout.EAST);
         return banner;

@@ -11,11 +11,11 @@ final class WorkspaceHome extends JPanel {
         setBorder(BorderFactory.createEmptyBorder(18, 22, 18, 22));
         add(feature(navigate), BorderLayout.NORTH);
         var columns = new JPanel(new GridLayout(1, 2, 16, 0));
-        columns.add(group("Market & materials",
+        columns.add(group("Desktop market & materials",
                 shortcut(WorkspaceTool.APPRAISAL, new JLabel("Value an inventory list"), navigate),
                 shortcut(WorkspaceTool.MARKET, new JLabel("Compare trade hub prices and fees"), navigate),
                 shortcut(WorkspaceTool.MATERIALS, new JLabel("Find missing build materials"), navigate)));
-        columns.add(group("Industry operations",
+        columns.add(group("Desktop industry tools",
                 shortcut(WorkspaceTool.PRODUCTION, new JLabel("Calculate batch costs and profit"), navigate),
                 shortcut(WorkspaceTool.HAULING, new JLabel("Plan loads, jumps and trip costs"), navigate),
                 shortcut(WorkspaceTool.AUDIT, auditSummary, navigate)));
@@ -50,12 +50,12 @@ final class WorkspaceHome extends JPanel {
         heading.setForeground(Color.WHITE);
         heading.setFont(heading.getFont().deriveFont(Font.BOLD, 30f));
         panel.add(heading, c);
-        var description = new JLabel("Coordinate builds, producers and deliveries.");
+        var description = new JLabel("Open the paired order board and shortcuts to the browser workspace.");
         description.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 10));
         description.setForeground(new Color(220, 229, 236));
         c.insets = new Insets(4, 0, 16, 0);
         panel.add(description, c);
-        var open = new JButton("Open order board");
+        var open = new JButton("Open Corporation");
         open.addActionListener(event -> navigate.accept(WorkspaceTool.CORPORATION));
         NwminBrand.primaryButton(open);
         c.insets = new Insets(0, 0, 0, 0);

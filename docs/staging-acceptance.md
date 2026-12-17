@@ -2,6 +2,14 @@
 
 **NOT READY FOR PRODUCTION RELEASE.** Local preflight completed. The staging D1 database, Worker, and custom domain were provisioned with explicit approval. Hosted acceptance is blocked on database preparation and OAuth setup.
 
+## Industrial Core Beta 1 follow-up
+
+The local beta starts from reviewed master `43a7bd69ec34e7c56431a9e18e039acad510df98`. GitHub verification run 49932957844 passed for that base. The local candidate passes all 42 workspace and 27 Java tests, including loopback pairing. Staging dry runs passed with both the template and ignored custom-domain config.
+
+The ignored config binds only `evenwmin-staging` (`c6f79abc-f9ee-4dcd-aa18-0ec2eceb7e1d`) and differs from the tracked production UUID. The staging homepage returned HTTP 200 and `/auth/login` returned 503. Wrangler had no authenticated session in this run. Live binding, versions, account tier, usage, and hosted migration state are unverified. The three retained SDE artifacts matched the recorded SHA-256 checksums, and the SQL identifies the pinned release and build. No hosted migration, import, OAuth setup, workload, or recovery rehearsal was performed. [Release checklist](release-checklist.md)
+
+Two imports of the retained SQL in a fresh local SQLite database both selected the same snapshot with 54,142 types, 5,164 blueprints, 19,331 activities and 66,015 entries. SQLite quick check returned `ok`, foreign-key check returned no rows, and the migrated schema contained both settlement triggers and the allocation and commitment guards.
+
 ## Release baseline
 
 | Check | Evidence |
@@ -52,4 +60,4 @@ Seed 50 producer profiles, 20 active projects, 250 active orders, 250 proposals,
 - Proposed limits are 300 timed Worker requests, an average of at most two requests per second, and concurrency stages of one, two and four. Start with sequential smoke checks. Collect 20 warm samples per operation where the cap allows. Use a fresh synthetic case for writes and separate retry checks. Run no ESI refreshes during the measured workload. Stop on unexpected 429/503, resource-limit errors, invariant failures or cost headroom exhaustion.
 - Proposed latency gates are warm p95 at or below 1 second for reads and 3 seconds for advanced planning and generation. Require zero unexpected errors and no resource-limit violations. Require measured CPU and subrequests below 80% of the confirmed plan or configured cap. On Workers Free this implies 8 ms CPU and 40 subrequests per invocation. Confirm the actual account plan and thresholds before load testing. Local SQLite timings are preflight evidence only. [Worker execution limits](https://developers.cloudflare.com/workers/platform/limits/) · [D1 execution limits](https://developers.cloudflare.com/d1/platform/limits/)
 
-Existing manual Stock receipt remains the operating procedure. The next step is authorized staging provisioning and acceptance. Production release requires its own decision after the hosted gates pass.
+Existing manual Stock receipt remains the operating procedure. Confirm Cloudflare access, plan and available quota before approving staging database preparation. Production release requires its own decision after the hosted gates pass.
