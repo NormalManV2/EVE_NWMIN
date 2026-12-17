@@ -1,5 +1,7 @@
 # WINTERCORE engineering progress
 
+Industrial Core Beta 1 is prepared as `2.0.2-beta.1` with MSI product version `2.0.2`. The desktop offers the established local tools and paired order board, plus browser shortcuts for the industrial workflows. See the [release checklist](release-checklist.md) for verification and approval status and the [member guide](member-onboarding.md) for usage.
+
 WINTERCORE extends the existing Java 21, Gradle, Swing and FlatLaf desktop application and the Cloudflare Worker, D1 and JavaScript browser workspace. Existing order payloads and database migrations are the compatibility baseline. The Gradle JUnit suite covers the desktop tools, including an opt-in paired workspace integration test. The Node suite exercises Worker routes and migrations against in-memory SQLite.
 
 | Priority | Capability | Baseline and next work |

@@ -1,4 +1,6 @@
-# EVENWMIN 2.0 workspace preview
+# WINTERCORE browser workspace
+
+Industrial Core Beta 1 is version `2.0.2-beta.1`. See the [member guide](../docs/member-onboarding.md) and [release checklist](../docs/release-checklist.md).
 
 One Cloudflare Worker serves the browser interface and the API used by both clients. D1 stores orders, activity, change counters and hashed session identifiers. The local desktop audit database, personal calculator settings and EVE mining credentials stay on the desktop.
 

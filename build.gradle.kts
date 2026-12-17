@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "NormalManV2"
-version = "2.0.1-SNAPSHOT"
+version = "2.0.2-beta.1"
 
 repositories {
     mavenCentral()
@@ -35,11 +35,16 @@ tasks.test {
 
 val desktopMain = "NormalManV2.DesktopAudit"
 
+tasks.jar {
+    manifest.attributes["Implementation-Version"] = project.version.toString()
+}
+
 tasks.register<JavaExec>("runDesktop") {
     group = "application"
-    description = "Runs the EVE Industry Workspace desktop application."
+    description = "Runs the WINTERCORE desktop application."
     classpath = sourceSets.main.get().runtimeClasspath
     mainClass.set(desktopMain)
+    systemProperty("wintercore.version", project.version.toString())
 }
 
 val cliDistribution = tasks.named<Sync>("installDist")
@@ -58,10 +63,14 @@ tasks.register<Exec>("windowsInstaller") {
         check(System.getProperty("os.name").startsWith("Windows")) { "Build the MSI on Windows." }
         val jpackage = File(packagingJdk.get(), "bin/jpackage.exe")
         check(jpackage.isFile) { "Set JAVA_HOME to a JDK that includes jpackage." }
+        val jdkRelease = File(packagingJdk.get(), "release")
+        check(jdkRelease.isFile && jdkRelease.readLines().any {
+            it.startsWith("JAVA_VERSION=\"21.") || it == "JAVA_VERSION=\"21\""
+        }) { "Set JAVA_HOME to a Java 21 JDK." }
         commandLine(
             jpackage.absolutePath,
             "--type", "msi",
-            "--name", "EVE Mining Audit",
+            "--name", "WINTERCORE",
             "--vendor", "Nuclear Winter Mining INC",
             "--icon", installerIcon.asFile.absolutePath,
             "--app-version", installerVersion,

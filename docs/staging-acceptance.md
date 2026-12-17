@@ -2,6 +2,14 @@
 
 **NOT READY FOR PRODUCTION RELEASE.** Local preflight completed. The staging D1 database, Worker, and custom domain were provisioned with explicit approval. Hosted acceptance is blocked on database preparation and OAuth setup.
 
+## Industrial Core Beta 1 follow-up
+
+The local beta starts from reviewed master `43a7bd69ec34e7c56431a9e18e039acad510df98`. GitHub verification run 49932957844 passed for that base. The local candidate passes all 42 workspace and 27 Java tests, including loopback pairing. Staging dry runs passed with both the template and ignored custom-domain config.
+
+The ignored config binds only `evenwmin-staging` (`c6f79abc-f9ee-4dcd-aa18-0ec2eceb7e1d`) and differs from the tracked production UUID. The staging homepage returned HTTP 200 and `/auth/login` returned 503. Wrangler had no authenticated session in this run. Live binding, versions, account tier, usage, and hosted migration state are unverified. The three retained SDE artifacts matched the recorded SHA-256 checksums, and the SQL identifies the pinned release and build. No hosted migration, import, OAuth setup, workload, or recovery rehearsal was performed. [Release checklist](release-checklist.md)
+
+Two imports of the retained SQL in a fresh local SQLite database both selected the same snapshot with 54,142 types, 5,164 blueprints, 19,331 activities and 66,015 entries. SQLite quick check returned `ok`, foreign-key check returned no rows, and the migrated schema contained both settlement triggers and the allocation and commitment guards.
+
 ## Release baseline
 
 | Check | Evidence |
@@ -33,11 +41,23 @@ Two successive imports into the separate local readiness D1 database succeeded. 
 
 Cloudflare lists D1 and Workers allowances for Free and Paid plans. The pinned import contains at least 144,652 base rows before indexes, which exceeds the Free allowance of 100,000 rows written per day. Confirm tier and account headroom before import. On Free, plan a separately reviewed multi-day import with activation last or obtain a separate plan-change approval. Workers Paid starts at US$5/month with included usage and metered overages. Incremental cost may be US$0 on an existing plan with sufficient headroom. The actual plan, available allowances and cost are unverified. No upgrade, paid monitoring or load is proposed for the provisioning step. [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/) · [D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/)
 
+### Beta acceptance import estimate
+
+The retained `catalog.sql` is 22,589,730 bytes. A fresh import is estimated at **259,349 D1 row writes** including the catalog pointer, two item indexes, and 6,412 entries in the partial blueprint-product index. Migrations, pruning an older snapshot, verification reads, and replay can add usage. The SQL skips already-present catalog rows on replay but still checks conflicts and updates the catalog pointer. Capture actual D1 metrics for each operation. If the account already has sufficient Paid allowances, expected incremental cost is US$0. At the published overage rate the estimated first-pass writes alone would cost approximately US$0.26 above the included write allowance. A Free account cannot run the retained import in one day.
+
+The latest probe returned HTTP 200 for the staging homepage and HTTP 503 for `/auth/login`. Authenticated Wrangler reads in NukeCaps confirmed staging version `ced5f603-85cd-4b5a-94c8-4b78db5f97f2` at 100%, the staging origin and marker, and the binding to `c6f79abc-f9ee-4dcd-aa18-0ec2eceb7e1d`.
+
+The operator confirmed Workers Free and authorized staging migrations subject to headroom. Before applying them, the two D1 databases reported 848 rows read, 193 rows written in the preceding 24 hours, and 98,304 bytes stored in total. Staging was empty. All 13 approved migrations applied successfully to the staging UUID. A read-only check confirmed the complete ledger through `0013_readiness_guards.sql`, SQLite quick check `ok`, zero foreign-key violations, and all nine expected allocation, commitment, legacy reservation and settlement triggers. The catalog has zero active rows. Trigger behavior on hosted operational records is still pending.
+
+The SDE import requires separate approval. A statement-boundary review of the retained SQL found three batches with estimated new D1 writes of 90,000, 89,890 and 79,459. On Free, schedule them in separate UTC quota windows, check shared account headroom before each batch, and defer a batch if it would exhaust the reserve for the existing workspace. Keep inserts in source order, verify counts for the pinned snapshot, and activate it after the final batch and completeness checks. Allow time for verification and any replay. This option stays on Free with US$0 additional plan cost. [D1 quotas and pricing](https://developers.cloudflare.com/d1/platform/pricing/)
+
+The read-only production check found version `a56cd3b9-f6fe-4b7f-8a48-dcebec6e45ac` at 100%. It binds the separate production D1 UUID `ce8c1512-fad5-4040-8067-9029e6e1965a`. Its ledger ends at `0004_industry_operations.sql` and it has no active SDE catalog table. This supersedes the production version recorded in the historical baseline below. Its exact source mapping and rollback compatibility remain unverified.
+
 ## Hosted gates
 
 | Gate | Status and evidence required |
 | --- | --- |
-| Isolation and migration | Blocked on hosted rollout. The verified staging UUID and exact origin are in the ignored config. Confirm the deployed marker and binding, then check schema, counts, repeated import, constraints, settlement, and corporation-scoped reads and writes. |
+| Isolation and migration | Live isolation, migrations through `0013`, integrity, and trigger presence verified. Snapshot counts and replay, operational constraints and settlement, and corporation-scoped reads and writes still need hosted acceptance. |
 | Live EVE SSO and desktop | Blocked. A real authorized operator must sign in with the three roles. Check callback handling, single-use pairing, expiration and revocation, then exercise a real staging desktop session. Coordinate membership revalidation without changing live corporation membership solely for the test. |
 | Industrial workflow | Blocked. Run the Rifter workflow through settlement and expenditure, record custody in Stock, and reserve for Wolf. Check repeated conversion and completion, competing stock and blueprint reservations, stale revisions, rollback of rejected allocations and reconciliation. |
 | PERF-02 | Blocked. No hosted latency, CPU, D1 row counters or error rates measured. |
@@ -52,4 +72,4 @@ Seed 50 producer profiles, 20 active projects, 250 active orders, 250 proposals,
 - Proposed limits are 300 timed Worker requests, an average of at most two requests per second, and concurrency stages of one, two and four. Start with sequential smoke checks. Collect 20 warm samples per operation where the cap allows. Use a fresh synthetic case for writes and separate retry checks. Run no ESI refreshes during the measured workload. Stop on unexpected 429/503, resource-limit errors, invariant failures or cost headroom exhaustion.
 - Proposed latency gates are warm p95 at or below 1 second for reads and 3 seconds for advanced planning and generation. Require zero unexpected errors and no resource-limit violations. Require measured CPU and subrequests below 80% of the confirmed plan or configured cap. On Workers Free this implies 8 ms CPU and 40 subrequests per invocation. Confirm the actual account plan and thresholds before load testing. Local SQLite timings are preflight evidence only. [Worker execution limits](https://developers.cloudflare.com/workers/platform/limits/) · [D1 execution limits](https://developers.cloudflare.com/d1/platform/limits/)
 
-Existing manual Stock receipt remains the operating procedure. The next step is authorized staging provisioning and acceptance. Production release requires its own decision after the hosted gates pass.
+Existing manual Stock receipt remains the operating procedure. Confirm Cloudflare access, plan and available quota before approving staging database preparation. Production release requires its own decision after the hosted gates pass.
