@@ -75,6 +75,7 @@ final class MiningAudit {
         Map<Long, BigDecimal> prices = outside.isEmpty() && !database.hasUnpricedEntries(corporation)
                 ? Map.of() : esi.prices();
         Map<Long, String> names = esi.names(nameIds);
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         int pending = database.save(corporation, outside, exempt, prices, names);
         return new ImportResult(observers.size(), outside.size(), exempt.size(), pending);
     }

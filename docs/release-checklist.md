@@ -2,6 +2,8 @@
 
 **Release held.** Application version `2.0.2-beta.1`. Windows Installer product version `2.0.2`.
 
+The preflight evidence below identifies the frozen PR #3 source and MSI. Independent audit Groups A through C and checkpoint 1 change the Worker, browser assets and database schema through migration `0017`. The successor candidate requires fresh CI on the exact source, a rebuilt MSI with a new hash, and the installer and hosted acceptance matrices. Include the financial role matrix, cancellation and correction history, allocation recovery at scale, and concurrent budget approval and proposal conversion in staging acceptance. The approved staging import continues under its existing checkpoint and authorization. [Independent audit remediation](independent-audit-remediation.md)
+
 ## Source and Windows preflight
 
 | Check | Result |
@@ -78,3 +80,33 @@ This is a provisional approval summary. Complete the open fields and attach stag
 ## GitHub publication gate
 
 Prepare the [prerelease body](github-prerelease.md), [changelog](../CHANGELOG.md) and [member guide](member-onboarding.md). After the production smoke tests and desktop installation matrix pass, obtain explicit publication approval. Create `v2.0.2-beta.1` on the exact tested source commit, attach its tested MSI and SHA-256 file, and mark the GitHub release as a prerelease.
+
+### Group D release gates
+
+The local candidate includes additive migration 0018. Fresh and populated 0017 upgrade checks passed locally. Private browser acceptance verified linking and conversion for all seven categories, historical receipt reconciliation, downstream reservation and custody-gated closure. Confirm migration compatibility on the hosted release candidate. Verify category mapping and controls, structured receipts, competing and repeated submissions, historical adjustment attribution, discrepancy resolution, guarded reversals and a downstream reservation on the approved hosted environment. Preserve the independent financial role matrix and the staging SDE import checkpoint. Hosted acceptance, successor installer validation and production approval remain pending. [Group D custody evidence](independent-audit-remediation.md#group-d-custody-checkpoint)
+
+### Application checkpoint release gates
+
+The local application candidate with migration 0019 passed 66 workspace tests, 36 Java 21 tests, both Worker dry runs, and fresh and populated 0018 upgrade checks. On the authorized hosted candidate, measure PERF-02 and verify pagination, delta recovery, authorization changes and legacy desktop compatibility under representative load. Keep the current staging SDE import checkpoint. [Scalability and reliability evidence](independent-audit-remediation.md#application-scalability-and-desktop-reliability)
+
+### Release engineering checkpoint
+
+- [x] Verify WC-18 locally with the pinned full SDE, exact content checks, retry recovery, quota failure cases, separate activation and retained snapshot rollback.
+- [x] Rebuild the Windows x64 MSI and verify the application and product versions, upgrade code, per-user shortcut metadata, unsigned status, bundled Java and synthetic SQLite. Preserve the candidate MSI and checksum evidence together.
+- [ ] Freeze the reviewed source, obtain authorization to push it, run **Verify Windows installer** on its exact SHA and retain the workflow ID, Java results, MSI checksum and metadata. The existing frozen MSI and earlier PR CI belong to an older tree.
+- [ ] Test the artifact in a disposable Windows profile. Install and launch from the Start menu, confirm the bundled runtime, record synthetic preferences and mining records, upgrade from the supported 2.0.1 predecessor, verify retention and launch, then uninstall and reinstall. Verify same-version deployment behavior separately if replacing a 2.0.2 build.
+- [ ] Obtain staging-specific approval, confirm account and binding read-only, preserve the verified staging import checkpoint, reconcile the next batch, and check quota and storage. Apply approved migrations or a Worker deployment only when their scope is authorized. Follow the hosted OAuth, custody, pairing and performance checks. [Staging entry procedure](staging-acceptance.md#release-engineering-entry)
+- [ ] Record PERF-02 hosted measurements, rehearse recovery and rollback, and request production rollout and publication approval separately.
+
+WC-01–WC-18 and WC-20 have local verification. WC-19 has local packaging and runtime evidence with hosted CI and the Windows installation matrix pending. The production release remains held. [Release engineering evidence](independent-audit-remediation.md#release-engineering-and-deployment-reliability)
+
+### Candidate freeze gates
+
+- [x] Review release inputs and freeze the intended remediation on `remediation/wintercore-audit`. Record its exact commit and tree in `build/wintercore-freeze/candidate.json`.
+- [x] Pass 72 workspace and 36 Java tests without failures or skips, both Worker dry runs, fresh and populated migration checks, and complete pinned import verification.
+- [x] Confirm the retained local unsigned MSI checksum and desktop input fingerprints. CI still needs to produce its own MSI for the frozen SHA.
+- [x] Record authenticated read-only staging metadata, quotas, SDE counts and secret-name readiness. Public sign-in and functional acceptance stay blocked by route isolation and credential rotation.
+- [ ] Authorize the branch-only push to `origin` at `https://github.com/NormalManV2/EVE_NWMIN` and monitor **Verify Windows installer** for the exact frozen SHA. Verify artifacts and record the run ID. PR #3 remains unmerged.
+- [ ] Execute the disposable Windows install, upgrade, functional, uninstall and reinstall matrix. [VM procedure](deployment.md#disposable-windows-procedure)
+- [ ] Separately authorize remediation of the competing staging route and rotation of the staging OAuth credential, then use the new staging preflight findings to approve any schema, SDE and Worker changes in order. [Hosted plan](staging-acceptance.md#dependency-ordered-hosted-execution)
+- [ ] Perform hosted identity, custody, reliability, PERF-02 and recovery acceptance, then obtain separate production and publication approval.

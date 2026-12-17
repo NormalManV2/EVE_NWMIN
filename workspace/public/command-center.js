@@ -127,7 +127,7 @@ function alerts(data) {
 function projectTable(data, manager) {
     const rows = data.items.map(row => {
         const material = row.materials ? `${row.materials.uncommitted} uncommitted · ${row.materials.unresolved} unresolved` : "No open requirements shown";
-        const blueprint = row.blueprints ? `${row.blueprints.uncovered} jobs without coverage` : "No open job plan shown";
+    const blueprint = row.blueprints ? `${row.blueprints.uncovered} jobs without a compatible hold` : "No open job plan shown";
         const blockers = row.blockers.length ? link(`${row.progress.blocked} blocked`, projectUrl(row.id, "Dependencies", row.blockers[0].id)) : "No blocked tasks";
         const result = [link(row.name, projectUrl(row.id)), word(row.category), row.manager, word(row.status), progress(row.progress.overall.percent),
             row.progress.remaining, row.activeOrders, blockers, link(material, projectUrl(row.id, "Allocations")),
@@ -203,8 +203,8 @@ export function openCommandCenter(api, activate, notice) {
             } else if (current === "departments") {
                 const matching = findDepartment() ? [findDepartment()] : summary.departments;
                 root.replaceChildren(section("Department workload", selection(), link("Open departmental coordination", "/projects.html?view=departments"),
-                    table(["Department", "Assigned", "Unassigned", "Ready", "Blocked orders", "Blocked proposals", "Pending proposals", "Completed", "Reported available", "Next deadline"],
-                        matching.map(row => [row.name, row.assigned, row.unassigned, row.ready, row.blocked, row.blockedProposals, row.pending, row.completed,
+                    table(["Department", "Assigned", "Unassigned", "Ready", "Blocked orders", "Blocked proposals", "Pending proposals", "Awaiting receipt", "Fulfilled", "Reported available", "Next deadline"],
+                        matching.map(row => [row.name, row.assigned, row.unassigned, row.ready, row.blocked, row.blockedProposals, row.pending, row.awaitingReceipt, row.completed,
                             quantity(row.availablePersonnel), utc(row.nextDue)]))), ...workTable(summary, findDepartment()));
             } else if (current === "inventory") {
                 const result = await get("/inventory");
@@ -217,7 +217,7 @@ export function openCommandCenter(api, activate, notice) {
                 const stock = section("Corporate stock", node("p", `${result.source} · ${result.valuationBasis}`), link("Manage stock and record receipts", "/?view=stock"), stockTable(result));
                 page(stock, result, "nextOffset", cursor => get("/inventory", { offset: cursor }), stockTable, ready);
                 root.replaceChildren(section("Outstanding approved material requirements",
-                    node("p", "Free stock is counted once across projects. Record completed upstream output in Stock before reserving it for a downstream job."),
+                    node("p", "Free stock is counted once across projects. Confirm upstream custody on the work order to make its accepted stock available for reservation."),
                     table(["Material", "Projects", "Uncommitted units", "Free units", "Shortage"],
                         result.requirements.map(row => [row.name ?? `Type ${row.typeId}`, row.projects, quantity(row.required),
                             quantity(row.available), quantity(row.shortage)]), "No uncommitted approved material requirements."),
@@ -229,7 +229,7 @@ export function openCommandCenter(api, activate, notice) {
                 const result = await get("/production");
                 if (!ready()) return;
                 root.replaceChildren(section("Production work", node("p", "Application work orders and saved job plans."),
-                    table(["Activity", "Planned jobs", "Jobs without blueprint coverage", "Facility gaps", "Ready orders", "Assigned orders", "Blocked orders"],
+        table(["Activity", "Planned jobs", "Jobs without a compatible blueprint hold", "Facility gaps", "Ready orders", "Assigned orders", "Blocked orders"],
                         ["manufacturing", "reaction"].map(activity => {
                             const job = result.jobs.find(row => row.activity === activity);
                             const order = result.orders.find(row => row.category === activity);
@@ -251,7 +251,8 @@ export function openCommandCenter(api, activate, notice) {
                 const result = await get("/financial");
                 if (!ready()) return;
                 const fields = [["approvedBudget", "Approved budgets"], ["actualRecorded", "Recorded expenditures"],
-                    ["remainingBudget", "Remaining approved budgets"], ["estimatedOutstanding", "Estimated outstanding"],
+                    ["remainingBudget", "Budgets less recorded expenditure"], ["approvedUnconverted", "Approved unconverted proposals"],
+                    ["openConverted", "Open work order commitments"], ["uncommittedForecast", "Uncommitted forecasts"], ["estimatedOutstanding", "Known estimated outstanding"],
                     ["budgetVariance", "Estimated variance"], ["plannedProfit", "Estimated production profit"]];
                 root.replaceChildren(section("Project financial forecasts",
                     node("p", "Recorded and estimated project amounts. Wallet verification is unavailable."),
@@ -259,8 +260,8 @@ export function openCommandCenter(api, activate, notice) {
                         [label, amount(result.totals[key].amount), `${result.totals[key].known} of ${result.totals[key].total}`])),
                     node("p", `${result.missingActual} completed tasks are missing recorded costs.${result.truncated ? " Showing the 40 most recently updated projects in scope." : ""}`),
                     node("p", `Recorded costs on separate work orders · ${amount(result.unlinkedOrders.recorded)} across ${result.unlinkedOrders.count} recorded orders${result.unlinkedOrders.truncated ? " shown" : ""}.`)),
-                section("Budgets at risk", table(["Project", "Projected variance", "Remaining budget"], result.atRisk.map(row =>
-                    [link(row.name, projectUrl(row.id, "Budget and costs")), amount(row.variance), amount(row.remaining)]))));
+                section("Budgets at risk", table(["Project", "Known exposure", "Projected variance", "Budget less actuals"], result.atRisk.map(row =>
+                    [link(row.name, projectUrl(row.id, "Budget and costs")), amount(row.knownExposure), amount(row.variance), amount(row.remaining)]))));
             } else if (current === "agenda") {
                 const result = await get("/agenda", { when });
                 if (!ready()) return;

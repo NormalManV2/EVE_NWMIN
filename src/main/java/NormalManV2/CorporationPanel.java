@@ -32,6 +32,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.ArrayDeque;
 import java.util.function.Supplier;
 import java.util.function.Consumer;
 import java.util.prefs.Preferences;
@@ -48,6 +49,8 @@ final class CorporationPanel extends JPanel {
     private final JButton refresh = new JButton("Refresh");
     private final JButton create = new JButton("New order");
     private final JButton fromEstimate = new JButton("Order from Production estimate");
+    private final JButton previousHistory = new JButton("Previous history page");
+    private final JButton nextHistory = new JButton("Next history page");
     private final JLabel status = new JLabel("Sign in on the website and choose Pair desktop.");
     private final JLabel identity = new JLabel();
     private final JComboBox<String> filter = new JComboBox<>(new String[]{"Active orders", "My work", "Available", "Overdue", "History"});
@@ -63,6 +66,11 @@ final class CorporationPanel extends JPanel {
     private List<Order> visible = List.of();
     private boolean busy;
     private boolean editing;
+    private final ArrayDeque<String> historyStarts = new ArrayDeque<>();
+    private String historyStart;
+    private String historyNext;
+    private Thread detailTask;
+    private long detailGeneration;
     private Instant nextDeadline = Instant.MAX;
 
     private final Consumer<Order> openMaterials;
@@ -145,6 +153,22 @@ final class CorporationPanel extends JPanel {
         producers.addActionListener(event -> openWorkspace("/producers.html"));
         toolbar.add(producers);
         toolbar.add(refresh);
+        toolbar.add(previousHistory);
+        toolbar.add(nextHistory);
+        previousHistory.setVisible(false);
+        nextHistory.setVisible(false);
+        previousHistory.addActionListener(event -> {
+            if (historyStarts.isEmpty()) return;
+            String previous = historyStarts.removeLast();
+            historyStart = previous.isEmpty() ? null : previous;
+            reload();
+        });
+        nextHistory.addActionListener(event -> {
+            if (historyNext == null) return;
+            historyStarts.addLast(historyStart == null ? "" : historyStart);
+            historyStart = historyNext;
+            reload();
+        });
         NwminBrand.primaryButton(create);
         var account = new JPanel(new BorderLayout(12, 0));
         account.add(identity, BorderLayout.WEST);
@@ -173,10 +197,27 @@ final class CorporationPanel extends JPanel {
         split.setResizeWeight(0.65);
         split.setDividerLocation(220);
         panel.add(split, BorderLayout.CENTER);
-        filter.addActionListener(event -> render());
+        filter.addActionListener(event -> {
+            boolean history = filter.getSelectedIndex() == 4;
+            historyStarts.clear();
+            historyStart = null;
+            historyNext = null;
+            previousHistory.setVisible(history);
+            nextHistory.setVisible(history);
+            if (client != null) {
+                board = null;
+                render();
+                reload();
+            }
+        });
         refresh.addActionListener(event -> reload());
         disconnect.addActionListener(event -> runTask(() -> {
-            client.logout();
+            try { client.logout(); }
+            catch (WorkspaceClient.SessionExpired expired) { return null; }
+            catch (IOException | InterruptedException failed) {
+                if (failed instanceof InterruptedException) Thread.currentThread().interrupt();
+                throw new WorkspaceClient.LocalSignOut();
+            }
             return null;
         }));
         create.addActionListener(event -> newOrder(null));
@@ -242,9 +283,9 @@ final class CorporationPanel extends JPanel {
         WorkspaceClient execute() throws IOException, InterruptedException;
     }
 
-    private record SyncResult(WorkspaceClient workspace, Board snapshot, String warning) {}
+    private record SyncResult(WorkspaceClient workspace, Board snapshot, String warning, String nextHistory) {}
 
-    private SyncResult synchronize(Operation operation) throws IOException, InterruptedException {
+    private SyncResult synchronize(Operation operation, boolean history, String after) throws IOException, InterruptedException {
         WorkspaceClient workspace;
         String warning = null;
         try {
@@ -254,21 +295,28 @@ final class CorporationPanel extends JPanel {
             workspace = client;
             warning = conflict.getMessage();
         }
-        return new SyncResult(workspace, workspace == null ? null : workspace.board(), warning);
+        if (workspace != null && history) {
+            var page = workspace.history(after);
+            return new SyncResult(workspace,page.board(),warning,page.next());
+        }
+        return new SyncResult(workspace, workspace == null ? null : workspace.board(), warning, null);
     }
 
     private void runTask(Operation operation) {
         if (busy) return;
+        boolean history = filter.getSelectedIndex() == 4;
+        String after = historyStart;
         setBusy(true);
         message("Syncing workspace…");
         Thread.startVirtualThread(() -> {
             try {
-                SyncResult result = synchronize(operation);
+                SyncResult result = synchronize(operation,history,after);
                 SwingUtilities.invokeLater(() -> apply(result));
             } catch (Exception failure) {
                 SwingUtilities.invokeLater(() -> {
-                    if (failure instanceof WorkspaceClient.SessionExpired) signOut();
-                    message(failure.getMessage() == null ? "Sync failed. Refresh to try again." : failure.getMessage());
+                    if (failure instanceof WorkspaceClient.SessionExpired || failure instanceof WorkspaceClient.LocalSignOut) signOut();
+                    String cached = board == null ? "" : "Showing last synchronized orders. ";
+                    message(cached + (failure.getMessage() == null ? "Sync failed. Refresh to try again." : failure.getMessage()));
                     setBusy(false);
                 });
             }
@@ -280,6 +328,7 @@ final class CorporationPanel extends JPanel {
             signOut();
             message("Signed out.");
         } else {
+            historyNext = result.nextHistory();
             if (client == null) {
                 client = result.workspace();
                 preferences.put("origin", client.origin().toString());
@@ -290,7 +339,7 @@ final class CorporationPanel extends JPanel {
             if (board != result.snapshot() || !now.isBefore(nextDeadline)) {
                 board = result.snapshot();
                 render();
-            }
+            } else showOrder();
             String warning = result.warning() == null ? "" : result.warning() + "   ";
             message(warning + "Synced " + CLOCK.format(now) + " UTC · " + client.origin().getHost());
         }
@@ -300,6 +349,9 @@ final class CorporationPanel extends JPanel {
     private void setBusy(boolean value) {
         busy = value;
         for (var button : List.of(connect, create, fromEstimate, refresh, disconnect)) button.setEnabled(!busy);
+        filter.setEnabled(!busy);
+        previousHistory.setEnabled(!busy && !historyStarts.isEmpty());
+        nextHistory.setEnabled(!busy && historyNext != null);
         address.setEnabled(!busy);
         code.setEnabled(!busy);
         for (var component : actions.getComponents()) component.setEnabled(!busy);
@@ -307,6 +359,8 @@ final class CorporationPanel extends JPanel {
 
     private void signOut() {
         timer.stop();
+        if (detailTask != null) detailTask.interrupt();
+        detailGeneration++;
         client = null;
         board = null;
         filter.setSelectedIndex(0);
@@ -356,8 +410,40 @@ final class CorporationPanel extends JPanel {
     }
 
     private void showOrder() {
+        if (detailTask != null) detailTask.interrupt();
+        long generation = ++detailGeneration;
+        WorkspaceClient workspace = client;
+        Order selected = selectedOrder();
+        renderOrder(null, null);
+        if (selected == null || workspace == null) return;
+        details.setText("Loading order details...");
+        loadDetails(workspace, selected.id(), null, generation);
+    }
+
+    private void loadDetails(WorkspaceClient workspace, String id, Integer before, long generation) {
+        detailTask = Thread.startVirtualThread(() -> {
+            try {
+                var result = workspace.detail(id,before);
+                SwingUtilities.invokeLater(() -> {
+                    if (generation == detailGeneration && client == workspace) renderOrder(result.order(), result.before());
+                });
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (IOException error) {
+                SwingUtilities.invokeLater(() -> {
+                    if (client != workspace) return;
+                    if (error instanceof WorkspaceClient.SessionExpired) signOut();
+                    else if (generation == detailGeneration) {
+                        renderOrder(null,null);
+                        details.setText(error.getMessage());
+                    }
+                });
+            }
+        });
+    }
+
+    private void renderOrder(Order order, Integer before) {
         actions.removeAll();
-        Order order = selectedOrder();
         if (order == null) {
             details.setText("No order selected.");
         } else {
@@ -365,7 +451,7 @@ final class CorporationPanel extends JPanel {
                     .append("\nRequested by ").append(order.requestedBy()).append("\n").append(order.notes());
             if (order.plan() != null && order.plan().kind() != null) {
                 text.append("\n").append(order.plan().kind());
-                order.plan().fields().forEach((key,value) -> text.append("\n").append(key).append(": ").append(value));
+                if (order.plan().fields() != null) order.plan().fields().forEach((key,value) -> text.append("\n").append(key).append(": ").append(value));
             }
             if (order.batches() != null) for (var batch : order.batches()) {
                 text.append("\n").append(batch.name()).append(" · ").append(batch.quantity()).append(batch.done() ? " finished" : " assigned");
@@ -377,6 +463,14 @@ final class CorporationPanel extends JPanel {
             }
             details.setText(text.toString());
             details.setCaretPosition(0);
+            if (before != null) {
+                var older = new JButton("Earlier activity");
+                older.addActionListener(event -> {
+                    older.setEnabled(false);
+                    loadDetails(client,order.id(),before,detailGeneration);
+                });
+                actions.add(older);
+            }
             if (order.plan() != null && order.plan().materials() != null && !order.plan().materials().isEmpty()) {
                 if ((board.member().manager() || order.requester() == board.member().pilot()) &&
                         List.of("REQUESTED", "APPROVED", "PRODUCTION", "BATCHES").contains(order.status())) {

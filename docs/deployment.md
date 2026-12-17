@@ -93,3 +93,71 @@ Secret registration creates staging Worker versions. Include those version chang
 4. For schema or data recovery, pause writes and reconcile post-bookmark commitments and financial changes before an authorized restore. A point-in-time restoration can discard subsequent writes. Record what must be replayed or reconciled, verify stock and copy-run totals, and reopen writes after smoke tests.
 
 Regional top-of-book refresh supports The Forge for published catalog items. Larger trades may execute at different prices. Stock counts are manually maintained. Record physically received outputs in Stock with an order reference before reserving downstream inputs. The Command Center has bounded report windows and the legacy board synchronizes retained order history. [Readiness findings and measured scope](production-readiness.md)
+
+## Resumable SDE imports
+
+Use `workspace/scripts/sde-deploy.js` for new plans. The legacy `import-sde.js` generates SQL with activation and cleanup for compatibility with existing fixtures. Use the resumable tool for isolated import and activation operations. It writes only inactive catalog rows during import and retains older snapshots for rollback.
+
+From the repository root, use Node 22.19 or later and choose a new plan directory. The database file in the following example is a dedicated local SQLite database with the workspace migrations applied. Its basename becomes the local target identity. Use a disposable copy of a migrated local D1 SQLite file or create a dedicated local fixture.
+
+```powershell
+$tool = 'workspace/scripts/sde-deploy.js'
+$plan = 'workspace/.wrangler/new-local-sde-plan'
+$db = 'workspace/.wrangler/sde-test.sqlite'
+$target = @('--database', 'sde-test.sqlite', '--db-file', $db)
+node $tool plan --plan-dir $plan --database sde-test.sqlite --release 20261215T110706Z --build 3844434 --types workspace/.wrangler/staging-preflight-sde/types.jsonl --blueprints workspace/.wrangler/staging-preflight-sde/blueprints.jsonl
+node $tool dry-run --plan-dir $plan
+node $tool status --plan-dir $plan
+node $tool run --plan-dir $plan @target
+node $tool verify --plan-dir $plan @target
+node $tool activate --plan-dir $plan @target --authorize activate --expected-active none
+```
+
+`plan` checks source schemas and identity, hashes both input files, and emits an ordered plan for types, blueprints, activities and entries. Store the trusted plan checksum with its source evidence. `dry-run` checks each batch checksum, lists the estimated reads, writes and storage, and reports the minimum number of Free-plan write windows implied by the estimate. These operations and `status` use local files only. Each `run` verifies the next relevant ranges against the planned rows and executes at most one batch of missing rows. Repeat until it reports `ready-to-verify`. A lost response or missing checkpoint can be resolved with row-by-row readback. `verify` checks exact counts, exact records, database integrity and blueprint foreign keys. This compares every manufacturing, reaction, invention and research relationship against the parsed inputs. The pinned December source has 21 missing item references on unpublished blueprints. The planner records their identities and permits the exception for the two reviewed source checksums.
+
+For recovery, stop other operators and confirm any started Cloudflare import is no longer running before clearing a stale lock directory. Use `recover` with the same plan and target. It archives the checkpoint and reconstructs progress through the first incomplete range without writing catalog rows. A valid checkpoint is bound to the canonical local database path. A corrupt manifest or altered batch requires restoring trusted plan files or generating a fresh plan directory from the pinned inputs. Stop when stored values differ from the manifest. Capture the affected keys and investigate provenance before any data correction. Never edit checkpoint hashes to advance an import.
+
+Activation requires a separate authorization and the exact current active snapshot (use `none` only for an empty pointer). It reruns content verification and uses a guarded pointer write. Coordinate exclusive catalog writers on one operator workstation during imports and verification, including legacy scripts and console SQL. The file lock coordinates importer processes on that workstation and the pointer update checks the expected active snapshot and exact counts. To roll back after activation, select the retained older plan and target, run `verify`, then use the same command shape with `rollback --authorize rollback --expected-active <new-snapshot>`. If the older content or a trusted manifest is unavailable, stop and follow the authorized backup or Time Travel procedure. Import and rollback leave corporate stock, orders and receipts intact.
+
+### Authorized hosted usage
+
+Hosted runs require the reviewed Wrangler configuration, authentication for the intended account and D1 database, the matching `CLOUDFLARE_ACCOUNT_ID` environment variable, and explicit approval per operation. Keep authentication within the Wrangler sign-in flow or authorized secret store. Set `$target` to `@('--environment','staging','--database',$stagingUuid,'--account',$accountId)` before planning in a new directory. Pass the same target arguments plus `--remote --config workspace/wrangler.staging.local.jsonc --authorize run` to an approved `run`. For approved `verify`, `recover`, `activate`, or `rollback`, set `--authorize` to the exact operation. Activate or roll back only after approval for the catalog pointer change.
+
+The runner inventories all visible D1 databases in the selected account and sums Wrangler's rolling 24-hour usage and current storage. It rechecks immediately before each write. The default reserve is 15% of each quota and `--margin` accepts 10–50%. The account-wide local quota journal also reserves estimates for earlier attempts that day because metrics can lag. A write whose result is uncertain pauses subsequent writes in the UTC window. If the quota journal is corrupt, preserve it and recheck account consumption and any pending import after the next UTC reset before an authorized operator archives it. Compare the observed totals against the Cloudflare dashboard before authorizing a window. If visibility is incomplete or conflicting, stop. There is no automatic scheduling or retry at UTC midnight. Estimates include index writes and storage headroom. Hosted consumption and performance require account observations. Cloudflare documents Free limits of 100,000 daily writes, 5 million daily reads, 500 MB per database and 5 GB account storage, with row quotas resetting at 00:00 UTC. [D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/) · [D1 limits](https://developers.cloudflare.com/d1/platform/limits/) · [D1 import and export](https://developers.cloudflare.com/d1/best-practices/import-export-data/)
+
+Keep the existing staging manifest and checkpoint directory unchanged. To continue that import, first compare the verified batch 1 evidence with a separately authorized read-only count and account-capacity check. Continue with the next eligible legacy batch under its existing approval process. For a separately approved transition to the new tool, plan the exact same pinned inputs and target in a different directory. Confirm the snapshot identity matches and use `recover` to read back existing content. The new batch boundaries differ from the old ones. Preserve the old checkpoint and the verified database evidence, and choose one runner going forward.
+
+## Windows candidate build and validation
+
+The **Verify Windows installer** workflow uses an x64 Windows runner, checksum-pinned Temurin 21.0.13.1+2, the Gradle wrapper and checksum-pinned WiX 3.14.1. It runs Java tests with local D1 pairing, packages the MSI, verifies its upgrade and installation metadata, and uploads a workflow artifact subject to repository access. The artifact contains the MSI, checksum, source and toolchain evidence, and JUnit XML. Workflow action commits and the Gradle distribution are pinned. The workflow has read-only repository permissions and performs no release publication. [Eclipse Temurin release](https://github.com/adoptium/temurin21-binaries/releases/tag/jdk-21.0.13.1%2B2) · [WiX release](https://github.com/wixtoolset/wix3/releases/tag/wix3141rtm)
+
+On Windows x64 with Java 21 and WiX 3.14.1 on `PATH`, start `npm --prefix workspace run dev` in a separate terminal. Then run the following from the repository root.
+
+```powershell
+$env:EVENWMIN_PREVIEW_PORT = '8787'
+.\gradlew.bat --no-daemon test windowsInstaller "-PwindowsInstallerOutput=build/windows-candidate"
+.\packaging\Verify-WindowsInstaller.ps1 -Msi build/windows-candidate/WINTERCORE-2.0.2.msi -OutputDirectory build/windows-evidence
+```
+
+Use a new output folder for a new candidate, and retain the exact MSI and evidence together. The verifier uses administrative extraction into its evidence directory and exercises the bundled AMD64 Java runtime and SQLite against a synthetic database. Its MSI checks cover per-user installation, the unchanged upgrade code, a lower-version upgrade rule, and the Start menu destination. The current application version is `2.0.2-beta.1` and jpackage uses numeric MSI version `2.0.2`. Replacing a previously packaged `2.0.2` is a same-version case. Establish an approved higher numeric MSI version for a later supported in-place upgrade, since changing only the beta suffix keeps the MSI version the same.
+
+In a disposable Windows x64 VM, use a fresh Windows profile and synthetic records to verify fresh install, launch, runtime, Start menu shortcut, upgrade from a supported numeric predecessor, preference and mining-data retention, launch after upgrade, uninstall, and reinstall. Check the existing registry preferences under `HKCU\Software\JavaSoft\Prefs` and the configured mining database, which defaults to `%LOCALAPPDATA%\EVENWMIN\data\mining-audit.db`. Record the prior and successor MSI hashes and the resulting installed product and shortcuts. The unsigned candidate can show Windows publisher warnings or be blocked by policy. The workflow and local extraction exercise packaging and runtime integrity. The VM installation matrix and hosted workflow execution are separate release gates.
+
+### Freeze handoff
+
+The local freeze receipt at `build/wintercore-freeze/candidate.json` records the branch, exact commit and tree, MSI checksum and verification baseline. Confirm `git rev-parse HEAD` equals the receipt before proposing the push. The approved push of `remediation/wintercore-audit` to `https://github.com/NormalManV2/EVE_NWMIN` triggers **Verify Windows installer**. Its Windows job checks the checkout against `GITHUB_SHA`. The existing **Verify WINTERCORE** Ubuntu workflow runs on master pushes and pull requests. If an open pull request follows this remediation branch, its update can also trigger the Ubuntu check. Expect no deployment or release publication from either workflow. After the run, verify its head SHA and retain JUnit XML, installer evidence, MSI and SHA-256 from the same run. Save the run identifier with the frozen source receipt.
+
+The verified baseline is Node 22.24.0, Wrangler 4.173.1, jose 6.3.1, Gradle 9.8.0, Temurin 21.0.13.1+2, WiX 3.14.1.8722, FlatLaf 3.7.2, Gson 2.13.2 and SQLite JDBC 3.47.0.0. The local MSI companion SHA-256 is `35acc4f876585113c966f52a1b8fffa30c31246f3e74f903552ee80451c5bcd6`. Download and hash-check the CI artifact separately when it exists.
+
+### Disposable Windows procedure
+
+Copy the CI-generated MSI, checksum, `installer-evidence.json`, and the verified supported MSI 2.0.1 into a disposable Windows x64 VM. Take a VM checkpoint. Use ordinary fresh test accounts and Windows Installer logs. Never reuse a live audit database, OAuth token or real profile. Record each row independently.
+
+| Gate | Procedure | Current status |
+| --- | --- | --- |
+| Fresh install and launch | Run `msiexec.exe /i "WINTERCORE-2.0.2.msi" /l*v fresh.log`. Verify install in the test user's local application directory and a Start menu shortcut pointing to `WINTERCORE.exe`. Launch from the shortcut, check settings and navigation, select an isolated audit DB path, and use the local audit feature to initialize and read that DB. Confirm the bundled Java image and record any unsigned Windows prompt exactly. | Blocked pending CI MSI and disposable VM. |
+| Upgrade and migration | Revert to a clean VM checkpoint or use a fresh profile. Install the 2.0.1 MSI and create synthetic mining rows with known totals and representative settings. Record the database and preference locations and application identity. Install the CI MSI with `msiexec.exe /i ... /l*v upgrade.log`. Confirm one installed product, same upgrade UUID, expected shortcut and app launch. Compare mining rows and settings and verify any app database schema upgrade. | Blocked. Local MSI metadata identified the same upgrade code and a lower-numeric-version rule. |
+| Desktop behavior | On the isolated installation, verify shortcut destinations, successful staging pairing, board snapshot and deltas, role visibility, network failure and recovery, expired cursor recovery and restart. Verify the synthetic mining records persist across restart. Use the staging origin only after the route isolation gate is closed. | Blocked for installed and hosted acceptance. Loopback pairing and board checks passed locally. |
+| Uninstall and reinstall | From that same test profile, uninstall the candidate through Installed Apps or `msiexec.exe /x "WINTERCORE-2.0.2.msi" /l*v uninstall.log`. Confirm application files and shortcuts are removed. Verify expected preference and database retention. Reinstall, launch and confirm one installed product and access to the synthetic data. Restore the VM checkpoint upon completion. | Blocked. |
+
+The staging preflight found a competing production-target Route and exhausted write headroom at the selected import safety margin. Resolve and verify isolation first. Then follow the approved recovery, migration, import, activation and deployment order in the [hosted staging plan](staging-acceptance.md#dependency-ordered-hosted-execution).

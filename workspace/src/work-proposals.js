@@ -1,37 +1,23 @@
 import { Problem } from "./http.js";
-import { decimal, formatDecimal } from "./industrial-math.js";
+import { budgetProjection, orderBudgetFence as orderFence } from "./project-budget.js";
+import { orderCost, recordedISK } from "./project-report.js";
 import { insertOrder, prepareOrder } from "./orders.js";
 import { checkRevision, commit, date, guard, key, managerOnly, money, priorities, select, text, uuid, whole } from "./project-store.js";
 import { insertPlannedTasks, plannedTaskDrafts } from "./project-tasks.js";
 import { approvalKey, assertApproved, canCoordinate, evaluateProposal, loadCoordination, plannedProposals, terminal } from "./work-proposal-state.js";
 import { jobTypes } from "../public/job-types.js";
+import { canViewOrderFinances, canViewProjectFinances, viewProposalFinances } from "./financial-access.js";
 
 const open = "('draft','blocked','ready_for_review','approved')";
-const amount = value => value == null ? 0n : decimal(value, "coordination estimate");
 const liveOrders = state => state.detail.tasks.flatMap(task => task.order ? [{ id: task.order.id, revision: task.order.revision }] : []);
-const orderFence = `AND NOT EXISTS (SELECT 1 FROM json_each(?) j LEFT JOIN orders o
-    ON o.corporation=corporate_projects.corporation AND o.id=j.value->>'id'
-    WHERE o.revision IS NOT (j.value->>'revision'))`;
 
-function budget(project, state, proposals) {
-    const current = state.rows.filter(row => row.status === "converted" && row.order_status !== "CANCELLED" &&
-        !(row.order_status === "COMPLETE" && row.order_actual !== null));
-    const committed = current.reduce((sum, row) => sum + amount(row.settings.estimate ?? row.facts.estimate), 0n);
-    const additional = proposals.reduce((sum, row) => sum + amount(row.estimate), 0n);
-    const actual = amount(state.detail.financial.actualRecorded);
-    const forecast = amount(state.detail.financial.projectedTotal);
-    const total = actual + committed + additional;
-    const projected = total > forecast ? total : forecast;
-    const unknown = state.detail.financial.projectedTotal === null || proposals.some(row => row.estimate === null) ||
-        current.some(row => (row.settings.estimate ?? row.facts.estimate) == null);
-    const limit = project.approval ? amount(project.approval.budget) : null;
-    return { budget: limit === null ? null : formatDecimal(limit), actual: formatDecimal(actual), openConverted: formatDecimal(committed),
-        proposed: formatDecimal(additional), projected: formatDecimal(projected), remaining: limit === null ? null : formatDecimal(limit - actual - committed),
-        unknown, over: limit !== null && projected > limit };
+function budget(project, state, pending, decisions = []) {
+    return budgetProjection(project, state.detail.tasks, state.rows, recordedISK(state.detail.financial.actualRecorded),
+        orderCost, decisions, pending.filter(row => row.status !== "approved"));
 }
 
 function decisionBudget(project, state, rows, input) {
-    const report = budget(project, state, rows);
+    const report = budget(project, state, [], rows);
     const reason = text(input.budgetReason ?? "", "a budget review note", 1000);
     if ((report.over || report.unknown) && !reason) throw new Problem(409, "Record a budget review reason for an over-budget or incomplete estimate.");
     return { report, reason };
@@ -55,20 +41,31 @@ function reflectsDemand(row, current) {
 
 function view(project, state, row, member, current) {
     const result = evaluateProposal(state, row, member);
+    const order = state.tasks.get(row.task_id)?.order;
+    const custody = order?.id === row.order_id ? order.custody : null;
     if (canCoordinate(project) && !terminal.has(row.status) && row.approval_key === approvalKey(project) && !reflectsDemand(row, current)) {
         result.blockers.push({ code: "demand_changed", message: "Outstanding demand changed. Regenerate and review this proposal." });
         result.readiness = "blocked";
     }
-    return { ...result, stale: row.approval_key !== approvalKey(project), budget: budget(project, state, row.order_id ? [] : [result]) };
+    return { ...result, custody, stale: row.approval_key !== approvalKey(project) };
 }
 
 export async function readProposals(db, project, member, id) {
     const state = await loadCoordination(db, project, member);
     const demand = new Map(plannedProposals(state).map(candidate => [candidate.source, candidate]));
-    if (id) return view(project, state, proposalFor(state, id), member, demand);
+    const allowed = canViewProjectFinances(member, project.manager);
+    const visible = (row, totals) => {
+        const order = state.tasks.get(row.task_id)?.order;
+        return viewProposalFinances({ ...row, budget: totals }, allowed, order?.id === row.order_id && Boolean(order) && canViewOrderFinances(member, order));
+    };
+    if (id) {
+        const row = view(project, state, proposalFor(state, id), member, demand);
+        return visible(row, allowed ? budget(project, state, row.order_id || row.stale ? [] : [row]) : null);
+    }
     const items = state.rows.map(row => view(project, state, row, member, demand));
     const current = items.filter(row => !terminal.has(row.status) && !row.stale);
-    const operational = { readyForReview: 0, approved: 0, blocked: 0, converted: 0, assigned: 0, inProgress: 0, completed: 0, cancelled: 0 };
+    const operational = { readyForReview: 0, approved: 0, blocked: 0, converted: 0, assigned: 0, inProgress: 0,
+        awaitingReceipt: 0, completed: 0, cancelled: 0 };
     for (const row of current) {
         if (row.readiness === "ready_for_review") operational.readyForReview++;
         if (row.readiness === "approved") operational.approved++;
@@ -76,16 +73,20 @@ export async function readProposals(db, project, member, id) {
     }
     for (const row of items.filter(row => row.order_id)) {
         operational.converted++;
-        if (row.order_status === "COMPLETE") operational.completed++;
+        if (row.order_status === "COMPLETE") {
+            if (row.custody?.complete) operational.completed++;
+            else operational.awaitingReceipt++;
+        }
         else if (row.order_status === "CANCELLED") operational.cancelled++;
         else {
             if (row.order_assignee) operational.assigned++;
             if (!["REQUESTED", "APPROVED"].includes(row.order_status)) operational.inProgress++;
         }
     }
-    return { items, departments: state.config, pools: [...state.pools.values()].map(pool => pool.name),
+    const totals = allowed ? budget(project, state, current) : null;
+    return { items: items.map(row => visible(row, totals)), departments: state.config, pools: [...state.pools.values()].map(pool => pool.name),
         facilities: state.facilities.map(({ id, name }) => ({ id, name })), revision: project.revision, planRevision: project.plan_revision,
-        eligible: canCoordinate(project), canManage: member.manager, budget: budget(project, state, current), operational,
+        eligible: canCoordinate(project), canManage: member.manager, budget: totals, operational,
         resources: { stock: state.resources.stock.filter(row => row.unfulfilled).map(({ typeId, name, available, unfulfilled }) =>
             ({ typeId, name, available, unfulfilled })), blueprints: state.resources.blueprints.filter(row => row.unfulfilled) } };
 }
@@ -122,7 +123,7 @@ export async function generateProposals(db, project, member, input) {
         const settings = { ...previous?.settings };
         if (previous && previous.facts.quantity !== facts.quantity) delete settings.estimate;
         const draft = { id, kind, facts, settings, status: changed ? "draft" : previous.status };
-        const status = evaluateProposal(state, draft, member).readiness;
+        const status = !changed && previous.status === "approved" ? "approved" : evaluateProposal(state, draft, member).readiness;
         if (!changed && previous.status === status && previous.department === (settings.department ?? department)) return [];
         return [{ id, source, kind, task: facts.taskId ?? null, department: settings.department ?? department, status,
             facts, settings, previous: previous?.revision ?? null }];
@@ -189,6 +190,16 @@ function editSettings(state, row, input) {
     return result;
 }
 
+function readTransferIds(ids) {
+    if (ids === undefined) return undefined;
+    if (!Array.isArray(ids) || ids.length > 2000) throw new Problem(400, "Choose up to 2,000 whole stock reservations.");
+    return ids.map(id => uuid(id, "allocation ID"));
+}
+
+function allocationProblem(issue) {
+    return Object.assign(new Problem(409, issue.message), { allocation: issue });
+}
+
 export async function reviewProposals(db, project, member, input, id) {
     managerOnly(member);
     checkRevision(project, input.revision);
@@ -197,15 +208,17 @@ export async function reviewProposals(db, project, member, input, id) {
     const references = id ? [{ id, revision: input.proposalRevision }] : input.proposals;
     if (!Array.isArray(references) || !references.length || references.length > 30 || !id && operation !== "approve" ||
         new Set(references.map(row => row?.id)).size !== references.length) throw new Problem(400, "Choose up to 30 distinct proposals to approve.");
-    const state = await loadCoordination(db, project, member);
+    const transferIds = id && operation === "approve" ? readTransferIds(input.transferIds) : undefined;
+    const state = await loadCoordination(db, project, member, transferIds);
     const rows = references.map(reference => {
         const row = proposalFor(state, uuid(reference?.id, "proposal ID"));
         checkProposal(project, row, reference.revision);
         return row;
     });
     const settings = operation === "edit" ? editSettings(state, rows[0], input) : null;
-    const evaluated = rows.map(row => evaluateProposal(state, row, member));
+    const evaluated = rows.map(row => evaluateProposal(state, row, member, transferIds));
     if (operation === "approve") {
+        if (transferIds && evaluated[0].materials.issues.length) throw allocationProblem(evaluated[0].materials.issues[0]);
         const demand = new Map(plannedProposals(state).map(candidate => [candidate.source, candidate]));
         if (evaluated.some(row => !row.orderKind || row.blockers.length || !reflectsDemand(row, demand))) {
             throw new Problem(409, "Reconcile outstanding demand and resolve blockers before approval.");
@@ -214,7 +227,8 @@ export async function reviewProposals(db, project, member, input, id) {
     const review = operation === "approve" ? decisionBudget(project, state, evaluated, input) : null;
     const reason = text(input.reason ?? "", "a review reason", 2000, ["reject", "cancel"].includes(operation));
     const status = operation === "edit" ? "draft" : { approve: "approved", reject: "rejected", cancel: "cancelled" }[operation];
-    const event = { proposalIds: rows.map(row => row.id), previous: rows.map(row => row.status), status, reason, budget: review };
+    const event = { proposalIds: rows.map(row => row.id), previous: rows.map(row => row.status), status, reason, budget: review,
+        ...(settings ? { estimateChange: { before: evaluated[0].estimate, after: settings.estimate ?? rows[0].facts.estimate } } : {}) };
     return commit(db, project, member, `proposal_${operation}`, event, {}, (scope, now) => [db.prepare(`UPDATE work_proposals
         SET status=?,settings=coalesce(?,settings),department=coalesce(?,department),revision=revision+1,updated_at=?
         WHERE corporation=? AND project_id=? AND id IN (SELECT value FROM json_each(?)) AND ${guard}`)
@@ -222,24 +236,42 @@ export async function reviewProposals(db, project, member, input, id) {
             JSON.stringify(event.proposalIds), ...scope)], orderFence, [JSON.stringify(liveOrders(state))]);
 }
 
-export async function convertProposal(db, project, member, input, id) {
+const mapMatches = (left, right) => Object.keys(left).length === Object.keys(right).length &&
+    Object.entries(left).every(([name, value]) => Object.hasOwn(right, name) && right[name] === value);
+
+function matchesExistingOrder(row, order) {
+    if (row.status !== "REQUESTED" || row.actual !== null || row.assignee !== null || row.batches !== "[]" ||
+        Object.keys(JSON.parse(row.reserved)).length || JSON.parse(row.history).length !== 1 ||
+        row.item.trim().toLowerCase() !== order.item.toLowerCase() || row.quantity !== order.quantity ||
+        row.pickup !== order.pickup || row.destination !== order.destination || row.due !== order.due) return false;
+    const actual = JSON.parse(row.plan);
+    const planned = JSON.parse(order.plan);
+    return actual.kind === planned.kind && actual.pool === planned.pool && actual.intervalDays === planned.intervalDays &&
+        mapMatches(actual.materials ?? {}, planned.materials) && mapMatches(actual.fields ?? {}, planned.fields);
+}
+
+export async function convertProposal(db, project, member, input, id, link) {
     managerOnly(member);
-    const replay = async () => db.prepare(`SELECT id AS proposalId,order_id AS orderId,task_id AS taskId FROM work_proposals
-        WHERE corporation=? AND project_id=? AND id=? AND status='converted'`).bind(...key(project), id).first();
+    const replay = async () => {
+        const result = await db.prepare(`SELECT id AS proposalId,order_id AS orderId,task_id AS taskId FROM work_proposals
+            WHERE corporation=? AND project_id=? AND id=? AND status='converted'`).bind(...key(project), id).first();
+        if (result && link && (result.orderId !== link.orderId || result.taskId !== link.taskId)) {
+            throw new Problem(409, "This proposal already has a different task or work order.");
+        }
+        return result;
+    };
     const existing = await replay();
     if (existing) return existing;
     checkRevision(project, input.revision);
     assertApproved(project);
     if (project.status !== "active") throw new Problem(409, "Activate the project before conversion.");
-    const state = await loadCoordination(db, project, member);
+    const transferIds = readTransferIds(input.transferIds);
+    const state = await loadCoordination(db, project, member, transferIds);
     const row = proposalFor(state, id);
     checkProposal(project, row, input.proposalRevision);
     if (row.status !== "approved") throw new Problem(409, "Approve this proposal before converting it.");
-    if (input.transferIds !== undefined && (!Array.isArray(input.transferIds) || input.transferIds.length > 2000)) {
-        throw new Problem(400, "Choose up to 2,000 whole stock reservations.");
-    }
-    const transferIds = input.transferIds?.map(id => uuid(id, "allocation ID"));
     const proposal = evaluateProposal(state, row, member, transferIds);
+    if (proposal.materials.issues.length) throw allocationProblem(proposal.materials.issues[0]);
     if (!proposal.orderKind || proposal.blockers.length) throw new Problem(409, "Resolve the current proposal blockers before conversion.");
     const current = new Map(plannedProposals(state).map(candidate => [candidate.source, candidate]));
     if (!reflectsDemand(row, current)) {
@@ -248,9 +280,11 @@ export async function convertProposal(db, project, member, input, id) {
     const review = decisionBudget(project, state, [proposal], input);
     const { facts, settings } = proposal;
     const job = state.jobs.get(facts.jobId);
+    if (link && (!job || row.task_id !== link.taskId)) throw new Problem(409, "Use the approved proposal for this imported job.");
     const taskId = row.task_id ?? crypto.randomUUID();
+    const orderId = link?.orderId ?? id;
     if (!row.task_id && state.tasks.size >= 1000) throw new Problem(422, "This project has reached its task limit.");
-    const order = await prepareOrder(db, member, { id, item: facts.item, quantity: facts.quantity, pickup: proposal.pickup,
+    const order = await prepareOrder(db, member, { id: orderId, item: facts.item, quantity: facts.quantity, pickup: proposal.pickup,
         destination: proposal.destination, due: proposal.due, notes: settings.notes ?? "",
         plan: { kind: proposal.orderKind, pool: proposal.recommendation?.pool ?? settings.pool ?? "", fields: settings.fields,
             materials: Object.fromEntries((job?.materials ?? []).map(material => [material.name, material.quantity])) } });
@@ -258,8 +292,15 @@ export async function convertProposal(db, project, member, input, id) {
     if (job && (storeNames.size !== job.materials.length || job.materials.some(material => !material.name))) {
         throw new Problem(409, "Resolve the job's material names in the active catalog.");
     }
-    const event = { proposalIds: [id], taskId, orderId: id, budget: review, transferred: proposal.materials.picked,
+    const priorOrder = link ? await db.prepare("SELECT * FROM orders WHERE corporation=? AND id=?")
+        .bind(project.corporation, orderId).first() : null;
+    if (link && (!priorOrder || !matchesExistingOrder(priorOrder, order))) {
+        throw new Problem(409, "Link an unused requested order with the approved output, inputs, pool, routing and deadline. Reconcile historical work separately.");
+    }
+    const event = { proposalIds: [id], taskId, orderId, linkedExisting: Boolean(link), budget: review, transferred: proposal.materials.picked,
         blueprintAllocation: proposal.blueprintHold?.id ?? null };
+    const picked = new Set(event.transferred);
+    const transferSnapshot = state.resources.allocations.filter(row => picked.has(row.id));
     const task = { title: facts.item, category: row.kind, typeId: facts.typeId, item: facts.item, quantity: facts.quantity, creditsResource: true,
         assignee: null, department: row.department, priority: settings.priority ?? facts.priority, due: proposal.due, estimate: proposal.estimate,
         durationSeconds: facts.durationSeconds, dependencies: facts.dependencies };
@@ -269,37 +310,48 @@ export async function convertProposal(db, project, member, input, id) {
     const stock = row.source_key.startsWith("resource/") ? state.resources.stock.find(item => item.typeId === facts.typeId) : null;
     try {
         await commit(db, project, member, "proposal_conversion", event, {}, (scope, now) => [
-            insertOrder(db, member, order, guard, scope),
+            priorOrder ? db.prepare(`UPDATE orders SET revision=revision+1 WHERE corporation=? AND id=? AND ${guard}`)
+                .bind(project.corporation, orderId, ...scope) : insertOrder(db, member, order, guard, scope),
             row.task_id ? db.prepare(`UPDATE project_tasks SET order_id=?,updated_at=?
-                WHERE corporation=? AND project_id=? AND id=? AND ${guard}`).bind(id, now, ...key(project), taskId, ...scope) :
+                WHERE corporation=? AND project_id=? AND id=? AND ${guard}`).bind(orderId, now, ...key(project), taskId, ...scope) :
                 db.prepare(`INSERT INTO project_tasks(corporation,project_id,id,details,status,plan_revision,order_id,updated_at)
-                    SELECT ?,?,?,?,'draft',?,?,? WHERE ${guard}`).bind(...key(project), taskId, JSON.stringify(task), project.plan_revision, id, now, ...scope),
+                    SELECT ?,?,?,?,'draft',?,?,? WHERE ${guard}`).bind(...key(project), taskId, JSON.stringify(task), project.plan_revision, orderId, now, ...scope),
             db.prepare(`UPDATE work_proposals SET order_id=?,blueprint_allocation_id=?,task_id=?,status='converted',revision=revision+1,updated_at=?
                 WHERE corporation=? AND project_id=? AND id=? AND ${guard}`)
-                .bind(id, event.blueprintAllocation, taskId, now, ...key(project), id, ...scope),
+                .bind(orderId, event.blueprintAllocation, taskId, now, ...key(project), id, ...scope),
             db.prepare(`UPDATE resource_allocations SET task_id=?,order_id=?,actor=?,actor_name=?,action='transfer',
                 reason='Converted approved work proposal',updated_at=?,request_id=?
                 WHERE corporation=? AND project_id=? AND id IN (SELECT value FROM json_each(?)) AND ${guard}`)
-                .bind(taskId, id, member.pilot, member.name, now, id, ...key(project), JSON.stringify(event.transferred), ...scope)
-        ], `${orderFence} AND NOT EXISTS (SELECT 1 FROM orders WHERE corporation=? AND id=?)
+                .bind(taskId, orderId, member.pilot, member.name, now, id, ...key(project), JSON.stringify(event.transferred), ...scope)
+        ], `${orderFence} ${priorOrder ? `AND EXISTS (SELECT 1 FROM orders WHERE corporation=? AND id=? AND revision=?)
+            AND NOT EXISTS (SELECT 1 FROM project_tasks WHERE corporation=? AND order_id=?)` :
+            "AND NOT EXISTS (SELECT 1 FROM orders WHERE corporation=? AND id=?)"}
             AND (? IS NULL OR EXISTS (SELECT 1 FROM production_facilities WHERE corporation=? AND id=? AND revision=?))
             AND (? IS NULL OR ?=coalesce((SELECT sum(available) FROM stock_balance WHERE corporation=? AND lower(trim(item))=?),0))
             AND (? IS NULL OR EXISTS (SELECT 1 FROM production_pools WHERE corporation=? AND name=? AND requirements=?))
+            AND NOT EXISTS (SELECT 1 FROM json_each(?) picked WHERE NOT EXISTS (
+                SELECT 1 FROM resource_allocations a WHERE a.corporation=? AND a.project_id=? AND a.kind='stock'
+                AND a.id=picked.value->>'id' AND a.quantity=picked.value->>'quantity'
+                AND a.stock_name=picked.value->>'stockName' AND a.type_id=picked.value->>'typeId'
+                AND a.task_id IS (picked.value->>'taskId') AND a.plan_revision IS ? AND a.status='reserved' AND a.order_id IS NULL))
             AND NOT EXISTS (SELECT 1 FROM json_each(?) i WHERE NOT EXISTS (
                 SELECT 1 FROM sde_catalog c JOIN sde_types t ON t.snapshot=c.snapshot AND t.type_id=i.value->>'typeId'
                 WHERE c.id=1 AND t.name_key=lower(trim(i.value->>'name')) AND (SELECT count(*) FROM sde_types n
                     WHERE n.snapshot=c.snapshot AND n.name_key=t.name_key)=1))`,
-        [JSON.stringify(liveOrders(state)), project.corporation, id, facility?.id ?? null, project.corporation, facility?.id ?? null,
+        [JSON.stringify(liveOrders(state)), project.corporation, orderId,
+            ...(priorOrder ? [priorOrder.revision, project.corporation, orderId] : []),
+            facility?.id ?? null, project.corporation, facility?.id ?? null,
             facility?.revision ?? null, stock?.typeId ?? null, stock?.available ?? null, project.corporation, stock?.nameKey ?? null,
             selectedPool?.name ?? null, project.corporation, selectedPool?.name ?? null,
-            selectedPool ? JSON.stringify(selectedPool.requirements) : null, JSON.stringify(catalogItems)]);
+            selectedPool ? JSON.stringify(selectedPool.requirements) : null,
+            JSON.stringify(transferSnapshot), ...key(project), project.plan_revision, JSON.stringify(catalogItems)]);
     } catch (error) {
         const converted = await replay();
         if (converted) return converted;
-        if (/allocation conflict|UNIQUE constraint failed/i.test(error.message)) {
-            throw new Problem(409, "A commitment or work order changed. Refresh the proposal and try again.");
+        if (/allocation conflict|UNIQUE constraint failed|Project or linked work changed/i.test(error.message)) {
+            throw allocationProblem({ code: "conversion_state_changed", message: "A commitment, project or work order changed. Refresh the proposal and try again." });
         }
         throw error;
     }
-    return { proposalId: id, orderId: id, taskId };
+    return { proposalId: id, orderId, taskId };
 }

@@ -1,4 +1,4 @@
-import { jobTypes } from "./job-types.js";
+import { jobTypes, orderKinds } from "./job-types.js";
 
 const byId = id => document.getElementById(id);
 const projectQuery = new URLSearchParams(location.search);
@@ -80,7 +80,7 @@ function paragraphs(values) {
     return list;
 }
 
-function percent(value) { return value === null ? "Unavailable" : `${value}%`; }
+function percent(value) { return value == null ? "Unavailable" : `${value}%`; }
 function choices(values) { return values.map(value => [value, label(value)]); }
 function field(name, title, value = "", type = "text", attributes = {}) { return { name, title, value, type, ...attributes }; }
 
@@ -153,7 +153,7 @@ function editProject(project) {
         field("priority", "Priority", project?.priority ?? "normal", "select", { values: choices(options.priorities) }),
         field("due", "Target completion (UTC)", dateInput(project?.due), "datetime-local"),
         field("participants", "Participating EVE character IDs (space-separated)", project?.participants.join(" ")),
-        field("estimatedBudget", "Estimated budget (ISK)", project?.financial.revisedEstimate), field("notes", "Project notes", project?.notes, "textarea", { maxLength: 4000 })];
+        field("estimatedBudget", "Estimated budget (ISK)", project?.financial?.revisedEstimate), field("notes", "Project notes", project?.notes, "textarea", { maxLength: 4000 })];
     if (options.canManage) fields.push(field("manager", "Project manager EVE character ID (optional)", project?.manager.id, "number", { min: 1 }));
     if (!project?.plan) fields.push(field("targets", "Targets (type ID, quantity per line)", quantityLines(project?.targets), "textarea"),
         field("resources", "Resource requirements (type ID, quantity per line)", quantityLines(project?.resources?.items.map(row => ({ typeId: row.typeId, quantity: row.required }))), "textarea"));
@@ -176,7 +176,7 @@ async function overview(append = false) {
     options = result;
     if (!filter.options.length) filter.append(new Option("All unarchived", ""), ...result.statuses.map(value => new Option(label(value), value)));
     const rows = result.items.map(project => [link(project.name, `/projects.html?id=${project.id}`), label(project.category), label(project.status),
-        project.manager.name, label(project.priority), percent(project.progress.overall.percent), percent(project.financial.utilizationPercent),
+        project.manager.name, label(project.priority), percent(project.progress.overall.percent), percent(project.financial?.utilizationPercent),
         timestamp(project.due), `${project.progress.blocked} blocked · ${project.progress.overdue} overdue`]);
     const grid = table(["Project", "Category", "Status", "Manager", "Priority", "Progress", "Budget used", "Target UTC", "Blockers"], rows, "No projects match this status.");
     if (append) byId("projectRows").append(grid);
@@ -209,7 +209,12 @@ async function mutate(path, input) {
 function transition(status) {
     const fields = [field("reason", "Transition note", "", "textarea", { maxLength: 2000 })];
     if (status === "approved") fields.unshift(field("approvedBudget", "Approved budget (ISK)", data.financial.revisedEstimate, "text", { required: true }));
-    editor(`${label(status)} project`, fields, input => mutate("/status", { ...input, status, planRevision: data.planRevision }), "Confirm");
+    const confirmTarget = status === "completed" && (data.planRevision !== null || data.tasks.some(task => task.order && !task.order.custody.complete));
+    if (confirmTarget) fields.unshift(
+        field("method", "Approved target", "stock", "select", { values: [["stock", "Verified available in stock"], ["waiver", "Approved exception"]] }),
+        field("reference", "Stock verification or exception reference", "", "textarea", { required: data.planRevision !== null, maxLength: 2000 }));
+    editor(`${label(status)} project`, fields, ({ method, reference, ...input }) => mutate("/status", { ...input, status,
+        planRevision: data.planRevision, ...(confirmTarget ? { completion: { method, reference } } : {}) }), "Confirm");
 }
 
 function describePlan(plan) {
@@ -261,27 +266,31 @@ function planPanel() {
 
 function taskEditor(task) {
     const taskChoices = data.tasks.filter(row => row.id !== task?.id).map(row => [row.id, row.title]);
-    editor(task ? "Edit task scope" : "Create task draft", [field("title", "Task title", task?.title, "text", { required: true, maxLength: 160 }),
-        field("category", "Category", task?.category ?? "administrative", "select", { values: choices(data.taskCategories) }),
-        field("typeId", "Item type ID (optional)", task?.typeId, "number", { min: 1 }),
-        field("quantity", "Required quantity", task?.quantity ?? 1, "number", { min: 1, required: true }),
+    const administrativeFields = [field("title", "Task title", task?.title, "text", { required: true, maxLength: 160 }),
         field("assignee", "Assignee character ID (optional)", task?.assignee, "number", { min: 1 }),
         field("department", "Department or functional group", task?.department),
         field("priority", "Priority", task?.priority ?? data.priority, "select", { values: choices(data.priorities) }),
-        field("due", "Deadline (UTC)", dateInput(task?.due), "datetime-local"), field("estimate", "Estimated task cost (ISK)", task?.estimate),
+        field("due", "Deadline (UTC)", dateInput(task?.due), "datetime-local"),
+        field("parentId", "Parent task", task?.parentId ?? "", "select", { values: [["", "None"], ...taskChoices] })];
+    const scopeFields = [
+        field("category", "Category", task?.category ?? "administrative", "select", { values: choices(data.taskCategories) }),
+        field("typeId", "Item type ID (optional)", task?.typeId, "number", { min: 1 }),
+        field("quantity", "Required quantity", task?.quantity ?? 1, "number", { min: 1, required: true }),
+        field("estimate", "Estimated task cost (ISK)", task?.estimate),
         field("durationSeconds", "Estimated duration (seconds)", task?.durationSeconds, "number", { min: 0 }),
-        field("parentId", "Parent task", task?.parentId ?? "", "select", { values: [["", "None"], ...taskChoices] }),
         field("dependencies", "Required prerequisites", task?.dependencies ?? [], "select", { values: taskChoices, multiple: true }),
-        field("creditsResource", "Fulfills a distinct resource requirement", task?.creditsResource ?? false, "checkbox")],
-    input => mutate(`/tasks${task ? `/${task.id}` : ""}`, { ...input, typeId: input.typeId ? Number(input.typeId) : null,
-        quantity: Number(input.quantity), assignee: input.assignee ? Number(input.assignee) : null, due: utc(input.due),
-        durationSeconds: input.durationSeconds ? Number(input.durationSeconds) : null, parentId: input.parentId || null,
-        ...(task?.estimateBasis === "installation" && input.estimate === (task.estimate ?? "") ? { estimate: undefined } : {}) }));
+        field("creditsResource", "Fulfills a distinct resource requirement", task?.creditsResource ?? false, "checkbox")];
+    editor(task?.sourceJob ? "Edit imported task details" : task ? "Edit task scope" : "Create task draft",
+        task?.sourceJob ? administrativeFields : [...administrativeFields, ...scopeFields],
+        input => mutate(`/tasks${task ? `/${task.id}` : ""}`, { ...input,
+            assignee: input.assignee ? Number(input.assignee) : null, due: utc(input.due), parentId: input.parentId || null,
+            ...(!task?.sourceJob ? { typeId: input.typeId ? Number(input.typeId) : null, quantity: Number(input.quantity),
+                durationSeconds: input.durationSeconds ? Number(input.durationSeconds) : null } : {}) }));
 }
 
 async function linkOrder(task) {
     const orders = await api(`/${projectId}/orders?${new URLSearchParams({ q: task.item ?? "" })}`);
-    const expected = { manufacturing: "Manufacturing", mining: "Mining", planetary: "PI", hauling: "Hauling" }[task.category];
+    const expected = orderKinds[task.category];
     const choices = orders.filter(order => order.quantity === task.quantity && order.kind === expected && order.item.toLowerCase() === task.item?.toLowerCase());
     if (!choices.length) throw new Error("No unlinked work order matches this task's item, activity, and quantity.");
     editor("Link an existing work order", [field("orderId", "Unlinked work order", choices[0].id, "select", { values: choices.map(order =>
@@ -298,7 +307,7 @@ function tasksPanel() {
             panel.append(button("Import proposed job drafts", () => mutate("/tasks/import", {})));
         }
     }
-    panel.append(table(["Task", "Activity", "Status", "Fulfilled", "Assignee", "Deadline", "Actions"], data.tasks.map(task => {
+    panel.append(table(["Task", "Activity", "Status", "Production", "Fulfilled", "Assignee", "Deadline", "Actions"], data.tasks.map(task => {
         const actions = node("div"); actions.className = "bar";
         if (data.canEdit && planning(data.status) && !task.order && ["draft", "ready"].includes(task.status)) actions.append(button("Edit", () => taskEditor(task)));
         if (data.canEdit && planning(data.status) && open(task.status) && task.planRevision !== null && (task.reviewedPlanRevision ?? task.planRevision) !== data.planRevision) {
@@ -306,11 +315,11 @@ function tasksPanel() {
                 [field("reason", "Why is this task still required?", "", "textarea", { required: true })],
                 input => mutate(`/tasks/${task.id}`, { ...input, operation: "carry_forward" }))));
         }
-        if (data.canManage && data.status === "active" && !task.order && ["manufacturing", "mining", "planetary", "hauling"].includes(task.category) &&
+        if (data.canManage && data.status === "active" && !task.order && !task.sourceJob && Object.hasOwn(orderKinds, task.category) &&
             ["draft", "ready"].includes(task.status) && !task.blockers.length && task.typeId) actions.append(button("Link order", () => linkOrder(task)));
         if (!task.order && open(task.status) && (data.canEdit || data.viewer === task.assignee) && (data.status === "active" || planning(data.status) && data.canEdit)) {
             const next = data.status !== "active" || task.blockers.length ? [] : { draft: ["ready"], ready: ["in_progress", "completed"], in_progress: ["in_progress", "completed"] }[task.status] ?? [];
-            if (data.canEdit) next.push("cancelled");
+            if (data.canEdit && task.status !== "in_progress" && !task.completedQuantity) next.push("cancelled");
             if (next.length) actions.append(button("Record progress", () => editor("Record task progress", [
                 field("status", "Status", next[0], "select", { values: choices(next) }),
                 field("completedQuantity", `Completed out of ${task.quantity}`, task.completedQuantity, "number", { min: task.completedQuantity }),
@@ -325,9 +334,14 @@ function tasksPanel() {
             view("Activity");
         }));
         const title = node("div"); title.append(node("strong", task.title), node("div", `${label(task.priority)}${task.department ? ` · ${task.department}` : ""}`));
+        const blocker = task.industrial?.assignment?.blockers[0]?.message ??
+            (task.industrial && !task.industrial.blueprintReady ? "A compatible job blueprint hold is required." : null);
+        if (blocker) title.append(node("div", blocker));
         title.id = `task-${task.id}`;
         if (target === task.id) title.classList.add("command-destination");
-        return [title, label(task.category), label(task.progressStatus), `${qty(task.completedQuantity)} / ${qty(task.quantity)}`, task.order?.assignedTo ?? task.assignee,
+        const production = task.order && ["manufacturing", "reaction"].includes(task.category) ?
+            `${qty(task.completedQuantity)} / ${qty(task.quantity)}` : "—";
+        return [title, label(task.category), label(task.progressStatus), production, `${qty(task.fulfillmentQuantity)} / ${qty(task.quantity)}`, task.order?.assignedTo ?? task.assignee,
             timestamp(task.order?.due ?? task.due), actions];
     }), "No tasks. Add tasks or import proposed jobs during planning."));
 }
@@ -335,13 +349,21 @@ function tasksPanel() {
 function costsPanel() {
     const costs = data.financial;
     const panel = byId("projectCosts");
+    if (!costs) {
+        panel.replaceChildren(node("h2", "Budget and costs"), node("p", "Project finances are available to the project manager and corporation managers."));
+        return;
+    }
     panel.replaceChildren(node("h2", "Budget and costs"), table(["Measure", "ISK"], [["Original estimated budget", costs.originalEstimate],
         ["Revised estimated budget", costs.revisedEstimate], ["Approved budget", costs.approvedBudget], ["Manual recorded", costs.manualRecorded],
-        ["Recorded on work orders", costs.workOrderRecorded], ["Total recorded", costs.actualRecorded], ["Remaining approved budget", costs.remainingBudget],
+        ["Recorded on work orders", costs.workOrderRecorded], ["Total recorded", costs.actualRecorded], ["Budget less actuals", costs.remainingBudget],
+        ["Approved proposals awaiting conversion", costs.approvedUnconverted], ["Open work order commitments", costs.openConverted],
+        ["Uncommitted forecast", costs.uncommittedForecast], ["Budget less actuals and commitments", costs.uncommittedBudget],
+        ["Known expenditure and forecast", costs.knownExposure], ["Projected total", costs.projectedTotal],
         [`Estimated outstanding (${costs.outstandingBasis})`, costs.estimatedOutstanding], ["Forecast variance (positive is over budget)", costs.budgetVariance],
         ["Estimated project value", costs.estimatedProjectValue], ["Planned profit", costs.plannedProfit], ["Projected profit", costs.projectedProfit]]
-        .map(([caption, amount]) => [caption, money(amount)])), node("p", `${costs.missingActual} completed tasks lack recorded costs. Expenditures are recorded and have no verified wallet source.`),
+        .map(([caption, amount]) => [caption, money(amount)])), node("p", `${costs.missingActual} terminal tasks lack recorded costs. ${costs.unknownCommitments} commitments have unknown costs. Expenditures are workspace records.`),
     table(["Task category", "Actual cost"], costs.breakdown.map(row => [label(row.category), money(row.amount)])));
+    if (costs.overBudget) panel.append(node("p", "Known expenditure and forecast are above the approved budget."));
     if (!data.approval && data.lastApproval) panel.append(node("p", `Previous approval · ${money(data.lastApproval.budget)} · ${data.lastApproval.name} · ${timestamp(data.lastApproval.at)}`));
     if (data.canManage && data.status !== "archived") panel.append(button("Record project expense", () => editor("Record a separate project expense",
         [field("description", "Expense description", "", "text", { required: true }), field("amount", "Amount (ISK)", "", "text", { required: true }),
@@ -425,7 +447,7 @@ async function allocationsPanel() {
             blueprintId: entry.id, quantity: Number(input.quantity), taskId: input.taskId || null, jobId: input.jobId || null, purpose: input.purpose }] }));
     }
 
-    panel.replaceChildren(node("h2", "Resource commitments"), node("p", `${report.ready ? "Resource coverage recorded" : "Some requirements are unfulfilled"} · ` +
+    panel.replaceChildren(node("h2", "Resource commitments"), node("p", `${report.ready ? "Resource coverage recorded" : "Stock or job blueprint commitments are outstanding"} · ` +
         `${report.eligible ? "Approved revision accepts commitments" : "New commitments require approval"}`));
     if (report.eligible && data.canEdit) panel.append(button("Reserve stock in bulk", bulk));
     panel.append(table(["Stock", "Approved", "Available", "Proposed", "Project held", "Order held", "Consumed", "Unfulfilled", "Actions"], report.stock.map(row => {
@@ -433,13 +455,19 @@ async function allocationsPanel() {
         if (report.eligible && data.canEdit && !row.issue) actions.append(button("Reserve", () => stockAction(row, "reserve")), button("Propose", () => stockAction(row, "propose")));
         return [row.name ?? row.typeId, qty(row.required), qty(row.available), qty(row.proposed), qty(row.projectReserved), qty(row.orderReserved),
             qty(row.consumed), qty(row.unfulfilled), row.issue ?? actions];
-    }), "No approved stock requirements."), node("h3", "Blueprint capacity"),
-    table(["Blueprint", "Required runs", "Uncovered runs", "Record", "Remaining", "Held", "Available", "Action"], report.blueprints.flatMap(row =>
+    }), "No approved stock requirements."), node("h3", "Blueprint inventory and reservations"),
+    table(["Blueprint", "Required runs", "Uncovered capacity", "Record", "Remaining", "Held", "Available", "Action"], report.blueprints.flatMap(row =>
         row.entries.length ? row.entries.map(entry => [row.name ?? row.typeId, row.runs, row.unfulfilled, `${label(entry.kind)} · ${entry.location}`,
             entry.remainingCapacity, entry.reservedCapacity, entry.availableCapacity,
             report.eligible && data.canEdit && entry.availableCapacity > 0 ? button("Reserve", () => blueprintAction(row, entry)) : label(entry.status)]) :
-            [[row.name ?? row.typeId, row.runs, row.unfulfilled, "Missing corporate blueprint", null, null, 0, null]])));
-    panel.append(node("h3", "Active and consumed allocations"), table(["Resource", "Quantity", "State", "Work order", "Purpose", "Actions"], report.allocations.map(row => {
+            [[row.name ?? row.typeId, row.runs, row.unfulfilled, report.blueprintEntriesLimited ? "No records in preview" : "Missing corporate blueprint",
+                null, null, row.availableOriginals || row.availableRuns, null]])));
+    if (report.blueprintEntriesLimited) panel.append(node("p", "Showing up to 200 relevant blueprint records. Availability calculations include all relevant records."));
+    if (report.jobs.length) panel.append(table(["Planned job", "Required runs", "Job blueprint commitment"], report.jobs.map(job =>
+        [job.id, qty(job.runs), job.blueprintReady ? "Covered" : "Compatible job hold required"])));
+    const active = node("div");
+    function showActive(page) {
+        active.replaceChildren(table(["Resource", "Quantity", "State", "Work order", "Purpose", "Actions"], page.allocations.map(row => {
         const controls = node("div"); controls.className = "bar";
         if (!row.orderId && ["reserved", "proposed"].includes(row.status) && data.canEdit) {
             controls.append(button("Release", () => confirm("Release allocation", [], "release", () => ({ allocationId: row.id }))));
@@ -453,8 +481,16 @@ async function allocationsPanel() {
                 controls.append(button("Settle fulfillment", () => confirm("Settle a fulfilled task allocation", [], "consume", () => ({ allocationId: row.id }))));
             }
         }
-        return [row.stockName ?? `${label(row.kind)} · type ${row.typeId}`, row.quantity, label(row.status), row.orderId, row.purpose, controls];
-    })));
+        const description = node("div", row.purpose);
+        description.append(node("br"), node("code", row.id));
+        return [row.stockName ?? `${label(row.kind)} · type ${row.typeId}`, row.quantity, label(row.status), row.orderId, description, controls];
+        })));
+        if (page !== report) active.append(button("First active allocations", () => showActive(report)));
+        if (page.nextAllocation) active.append(button("Next active allocations", async () =>
+            showActive(await api(`/${projectId}/allocations?after=${page.nextAllocation}`))));
+    }
+    showActive(report);
+    panel.append(node("h3", "Active allocations"), active);
     panel.append(button("Allocation history", async () => {
         const container = byId("allocationHistory");
         container.replaceChildren(node("h3", "Allocation history"));
@@ -493,6 +529,8 @@ function draw() {
         table(["Task category", "Completed", "Total", "Fulfillment"], Object.entries(data.progress.categories).filter(([, group]) => group.total)
             .map(([name, group]) => [label(name), group.completed, group.total, percent(group.percent)])));
     if (data.approval) byId("projectOverview").append(node("p", `Approved by ${data.approval.name} · ${timestamp(data.approval.at)} · ${data.approval.planRevision === null ? "manual scope" : `plan revision ${data.approval.planRevision}`}`));
+    if (data.completion) byId("projectOverview").append(node("p",
+        `${data.completion.outcome === "with_exceptions" ? "Completed with approved exception" : "Approved target verified in stock"} · ${data.completion.reference}`));
     planPanel();
     byId("projectResources").replaceChildren(node("h2", "Project resources"), paragraphs(data.resources.warnings),
         node("p", "Proposed allocations are estimates. Confirmed allocations include project-held stock and linked work order reservations.") ,
@@ -509,9 +547,11 @@ function draw() {
                 task.blockers.map(id => titles.get(id)).join(", ")];
         })));
     byId("projectOrders").replaceChildren(node("h2", "Associated work orders"), link("Open order board", "/?view=orders"),
-        table(["Task", "Order", "Status", "Assigned", "Fulfilled", "Recorded cost"], data.tasks.filter(task => task.order).map(task =>
-            [task.title, `${task.order.item} · ${task.order.id}`, label(task.order.status.toLowerCase()), task.order.assignedTo,
-                `${task.completedQuantity} / ${task.quantity}`, money(task.actualCost)]), "No linked orders."));
+        table(["Task", "Order", "Status", "Assigned", "Produced", "Delivered", "Received", "Accepted", "Fulfilled", "Recorded cost"],
+            data.tasks.filter(task => task.order).map(task =>
+                [task.title, link(task.order.item, `/?view=orders&order=${task.order.id}`), label(task.progressStatus), task.order.assignedTo,
+                    task.order.custody.produced ?? "—", qty(task.order.custody.delivered), qty(task.order.custody.received),
+                    qty(task.order.custody.accepted), `${task.fulfillmentQuantity} / ${task.quantity}`, money(task.actualCost)]), "No linked orders."));
     costsPanel(); historyPanel(); view(currentView);
 }
 
@@ -547,15 +587,27 @@ function decideProposal(rows, operation) {
     const notes = operation === "reject" || operation === "cancel" ?
         [field("reason", "Review reason", "", "textarea", { required: true })] :
         [field("budgetReason", "Budget review reason for any overrun or unknown costs", "", "textarea")];
-    if (conversion) notes.push(field("confirmed", "Create an unassigned order and transfer the listed stock commitments",
-        false, "checkbox", { required: true }));
     const row = rows[0];
+    if ((conversion || operation === "approve" && rows.length === 1) && row.facts.jobId) notes.push(field("reservations",
+        "Stock reservation IDs, one per line. Leave blank for automatic selection.",
+        row.materials.picked.join("\n"), "textarea"));
+    if (conversion) notes.push(field("confirmed", "Create an unassigned order and transfer whole stock commitments",
+        false, "checkbox", { required: true }));
     editor(`${label(operation)} ${rows.length === 1 ? row.facts.item : `${rows.length} proposals`}`, notes, input => {
         if (rows.length > 1) return mutate("/proposals", { ...input, operation,
             proposals: rows.map(row => ({ id: row.id, revision: row.revision })) });
         return mutate(`/proposals/${row.id}`, { ...input, operation, proposalRevision: row.revision,
-            ...(conversion ? { transferIds: row.materials.picked } : {}) });
+            ...(input.reservations?.trim() ? { transferIds: input.reservations.trim().split(/\s+/) } : {}) });
     }, label(operation));
+}
+
+function linkProductionOrder(row) {
+    editor("Link a requested production order", [
+        field("orderId", "Existing order ID", "", "text", { required: true, maxLength: 36 }),
+        field("budgetReason", "Budget review reason for any overrun or unknown costs", "", "textarea"),
+        field("confirmed", "Attach the approved blueprint and stock commitments to this order", false, "checkbox", { required: true })
+    ], input => mutate(`/tasks/${row.task_id}`, { ...input, operation: "link_order", proposalId: row.id,
+        proposalRevision: row.revision, transferIds: row.materials.picked }), "Link order");
 }
 
 async function coordinationPanel() {
@@ -577,9 +629,12 @@ async function coordinationPanel() {
         button("Approve selected", () => decideProposal([...selected.values()], "approve")));
     panel.replaceChildren(node("h2", "Work orders and coordination"), bar,
         node("p", `${queue.items.length} proposals · ${queue.operational.readyForReview} ready for review · ${queue.operational.approved} approved · ${queue.operational.blocked} blocked`),
-        node("p", `${queue.operational.converted} orders · ${queue.operational.assigned} assigned · ${queue.operational.inProgress} in progress · ${queue.operational.completed} completed · ${queue.operational.cancelled} cancelled`),
-        node("p", `Approved budget ${money(queue.budget.budget)} · recorded ${money(queue.budget.actual)} · open converted work ${money(queue.budget.openConverted)} · pending estimates ${money(queue.budget.proposed)}`),
-        node("p", `Projected total ${money(queue.budget.projected)} · remaining after existing commitments ${money(queue.budget.remaining)}${queue.budget.over ? " · over budget" : ""}${queue.budget.unknown ? " · incomplete estimates" : ""}`));
+        node("p", `${queue.operational.converted} orders · ${queue.operational.assigned} assigned · ${queue.operational.inProgress} in progress · ${queue.operational.completed} completed · ${queue.operational.cancelled} cancelled`));
+    if (queue.budget) {
+        const budget = queue.budget;
+        panel.append(node("p", `Approved budget ${money(budget.budget)} · recorded expenditure ${money(budget.actual)} · approved proposals ${money(budget.approvedUnconverted)} · open order commitments ${money(budget.openConverted)} · unapproved estimates ${money(budget.proposed)}`),
+            node("p", `Known expenditure and forecast ${money(budget.knownExposure)} · projected total ${money(budget.projected)} · remaining after commitments ${money(budget.remaining)}${budget.over ? " · over budget" : ""}${budget.unknown ? " · incomplete estimates" : ""}`));
+    }
     if (!queue.eligible) panel.append(node("p", "Generation and review require an approved project. Conversion requires an active project."));
     const items = queue.items.filter(row => !coordinationFilter || row.kind === coordinationFilter);
     for (const dept of queue.departments) {
@@ -592,7 +647,8 @@ async function coordinationPanel() {
                 details.open = true;
                 details.classList.add("command-destination");
             }
-            const status = row.order_status ? label(row.order_status.toLowerCase()) : row.stale && row.status !== "superseded" ? "Historical revision" : label(row.readiness);
+            const status = row.order_status === "COMPLETE" ? row.custody?.complete ? "Fulfilled" : "Awaiting receipt" :
+                row.order_status ? label(row.order_status.toLowerCase()) : row.stale && row.status !== "superseded" ? "Historical revision" : label(row.readiness);
             const summary = node("summary", `${row.facts.item} · ${qty(row.facts.quantity)}${row.facts.unit ? " " + row.facts.unit : ""} · ${label(row.kind)} · ${status}`);
             details.append(summary, node("p", row.facts.rationale),
                 node("p", `${label(row.settings.priority ?? row.facts.priority)} priority · deadline ${timestamp(row.due)} · estimate ${money(row.estimate)} · activity duration ${time(row.facts.durationSeconds)}`));
@@ -602,8 +658,8 @@ async function coordinationPanel() {
             } else {
                 if (row.blockers.length) details.append(paragraphs(row.blockers.map(blocker => blocker.message)));
                 if (row.dependencies.length) details.append(table(["Prerequisite", "Status"], row.dependencies.map(task => [task.title, label(task.status)])));
-                if (row.materials.shortages.length) details.append(table(["Missing committed input (type ID)", "Quantity"],
-                    row.materials.shortages.map(item => [item.typeId, qty(item.quantity)])));
+                if (row.materials.issues.length) details.append(table(["Material type ID", "Uncommitted quantity", "Selection result"],
+                    row.materials.issues.map(item => [item.typeId, item.quantity === null ? "—" : qty(item.quantity), item.message])));
                 if (row.materials.picked.length) details.append(node("p", `${row.materials.picked.length} existing stock commitments selected for transfer.`));
                 if (row.blueprintHold) details.append(node("p", `Blueprint commitment ${row.blueprintHold.id}`));
                 if (row.recommendation) details.append(node("p", `${row.recommendation.availableSlots} available slots · ${row.recommendation.unknownSkills} unknown skill profiles · ${row.recommendation.staleSkills} stale profiles`),
@@ -624,7 +680,13 @@ async function coordinationPanel() {
                     caption.prepend(selectRow);
                     controls.append(button("Approve", () => decideProposal([row], "approve")), caption);
                 }
-                if (row.readiness === "approved" && data.status === "active") controls.append(button("Convert to work order", () => decideProposal([row], "convert")));
+                const canSelectLines = row.blockers.length && row.blockers.every(item => ["search_limit", "no_exact_combination"].includes(item.code));
+                if (canSelectLines && row.status !== "approved") controls.append(button("Approve with selected reservations",
+                    () => decideProposal([row], "approve")));
+                if ((row.readiness === "approved" || row.status === "approved" && canSelectLines) && data.status === "active") {
+                    controls.append(button("Convert to work order", () => decideProposal([row], "convert")));
+                    if (row.facts.jobId && row.readiness === "approved") controls.append(button("Link existing production order", () => linkProductionOrder(row)));
+                }
                 details.append(controls);
             }
             panel.append(details);
@@ -651,8 +713,11 @@ async function departmentWorkload() {
         panel.append(node("h2", department.name),
             node("p", `${rows.length} open · ${rows.filter(row => ["ready_for_review", "approved", "ready"].includes(row.readiness)).length} ready or approved · ${rows.filter(row => row.readiness === "blocked").length} blocked`),
             node("p", `Responsible character IDs ${department.members.join(", ") || "Unassigned"}`),
-            table(["Project", "Work", "Status", "Deadline", "Assigned"], rows.map(row =>
-                [link(row.project, `/projects.html?id=${row.projectId}`), `${row.item} · ${qty(row.quantity)}`, label(row.readiness), timestamp(row.due), row.assignedTo])));
+            table(["Project", "Work", "Status", "Fulfilled", "Deadline", "Assigned"], rows.map(row =>
+                [link(row.project, `/projects.html?id=${row.projectId}`),
+                    row.orderStatus ? link(row.item, `/?view=orders&order=${row.orderId}`) : `${row.item} · ${qty(row.quantity)}`,
+                    row.blockers?.[0]?.message ?? label(row.readiness), row.fulfilled === null ? "—" : `${qty(row.fulfilled)} / ${qty(row.quantity)}`,
+                    timestamp(row.due), row.assignedTo])));
         if (queue.canManage) panel.append(button("Edit department", () => editor("Edit department", [
             field("name", "Name", department.name, "text", { required: true }),
             field("categories", "Work categories", department.categories, "select", { multiple: true, values: choices(queue.categories) }),

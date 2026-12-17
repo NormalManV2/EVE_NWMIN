@@ -1,12 +1,14 @@
 import { Problem } from "./http.js";
 import { readPlan } from "./projects.js";
+import { convertProposal } from "./work-proposals.js";
+import { orderKinds } from "../public/job-types.js";
 import { actualStatus, checkRevision, closed, commit, date, editOnly, guard, itemNames, key, managerOnly, money, pilots,
     planning, priorities, select, taskCategories, tasksFor, text, uuid, whole } from "./project-store.js";
 
-export const orderKinds = { manufacturing: "Manufacturing", reaction: "Reaction", procurement: "Procurement", mining: "Mining",
-    refining: "Refining", planetary: "PI", hauling: "Hauling" };
 const progressTransitions = { draft: ["ready", "cancelled"], ready: ["in_progress", "completed", "cancelled"],
     in_progress: ["completed", "cancelled"], completed: [], cancelled: [] };
+
+const importedEdits = new Set(["revision", "title", "assignee", "department", "priority", "due", "parentId"]);
 
 export function blockedBy(task, tasks) {
     return task.dependencies.filter(id => !tasks.has(id) || actualStatus(tasks.get(id)) !== "completed");
@@ -65,8 +67,17 @@ export async function saveTask(db, project, member, input, id, checkMembership) 
         throw new Problem(409, "Keep the existing work record and create a separate task for changed requirements.");
     }
     if (!id && tasks.size >= 1000) throw new Problem(422, "This project has reached its 1,000 task limit.");
+    if (existing?.sourceJob && Object.keys(input).some(field => !importedEdits.has(field))) {
+        throw new Problem(409, "Recalculate and approve a plan revision to change imported production scope.");
+    }
     id ??= crypto.randomUUID();
     const { details, parentId } = await taskDetails(db, member, input, existing, checkMembership);
+    if (existing?.sourceJob) {
+        const { id, projectId, parentId, status, completedQuantity, actualCost, planRevision, reviewedPlanRevision,
+            sourceJob, updatedAt, order, ...original } = existing;
+        Object.assign(details, original, Object.fromEntries(Object.keys(input).filter(field =>
+            field !== "revision" && field !== "parentId").map(field => [field, details[field]])));
+    }
     tasks.set(id, { ...details, parentId });
     validateGraph(tasks, "dependencies", task => task.dependencies);
     validateGraph(tasks, "parent links", task => task.parentId ? [task.parentId] : []);
@@ -103,10 +114,8 @@ export function plannedTaskDrafts(project, snapshot, existing) {
         group.set(job.recipeId, ids);
         return { id, job };
     });
-    const demandedOutputs = new Map(snapshot.requirements.map(row => [row.typeId, row.productionId]));
     const rows = jobs.filter(({ job }) => !covered.has(job.id)).map(({ id, job }) => {
-        const output = job.outputs.find(row => row.typeId === snapshot.target.typeId) ??
-            job.outputs.find(row => demandedOutputs.get(row.typeId) === job.recipeId) ?? job.outputs[0];
+        const output = plannedOutput(snapshot, job);
         return { id, job: job.id, details: { title: `${output.name ?? `Type ${output.typeId}`} · ${job.runs} runs`,
             category: job.activity, typeId: output.typeId, item: output.name, quantity: output.quantity, creditsResource: true,
             outputs: job.outputs, blueprintTypeId: job.blueprintTypeId, facilityId: job.facilityId, runs: job.runs,
@@ -116,6 +125,28 @@ export function plannedTaskDrafts(project, snapshot, existing) {
     });
     if (existing.length + rows.length > 1000) throw new Problem(422, "This import would exceed 1,000 project tasks.");
     return rows;
+}
+
+function plannedOutput(snapshot, job) {
+    return job.outputs.find(row => row.typeId === snapshot.target.typeId) ??
+        job.outputs.find(row => snapshot.requirements.some(requirement => requirement.typeId === row.typeId &&
+            requirement.productionId === job.recipeId)) ?? job.outputs[0];
+}
+
+export function matchesImportedJob(snapshot, job, task, tasks, planRevision) {
+    if (!snapshot || !job || task?.sourceJob !== job.id || task.planRevision !== planRevision) return false;
+    const output = plannedOutput(snapshot, job);
+    if (task.typeId !== output.typeId || task.item !== output.name || task.quantity !== output.quantity ||
+        task.category !== job.activity || task.blueprintTypeId !== job.blueprintTypeId ||
+        task.facilityId !== job.facilityId || task.runs !== job.runs || task.durationSeconds !== job.durationSeconds ||
+        task.creditsResource !== true || JSON.stringify(task.outputs) !== JSON.stringify(job.outputs)) return false;
+    const required = snapshot.jobs.filter(candidate => job.prerequisiteRecipeIds.includes(candidate.recipeId));
+    return task.dependencies.length === required.length && required.every(candidate =>
+        task.dependencies.filter(id => {
+            const prerequisite = tasks.get(id);
+            return prerequisite?.sourceJob === candidate.id &&
+                (prerequisite.reviewedPlanRevision ?? prerequisite.planRevision) === planRevision;
+        }).length === 1);
 }
 
 export function insertPlannedTasks(db, project, rows, scope, now) {
@@ -167,6 +198,9 @@ export async function changeTask(db, project, member, id, input) {
         throw new Problem(400, "Record fulfillment while in progress and confirm the full quantity to complete the task.");
     }
     if (status === "cancelled" && quantity !== task.completedQuantity) throw new Problem(400, "Cancellation cannot change recorded fulfillment.");
+    if (status === "cancelled" && (task.completedQuantity > 0 || task.status === "in_progress")) {
+        throw new Problem(409, "Reconcile recorded task work before cancellation. Keep its material and blueprint commitments intact.");
+    }
     return commit(db, project, member, "task_progress", { taskId: id, from: task.status, to: status, quantity,
         note: text(input.note ?? "", "a progress note", 2000) }, {}, (scope, now) => [db.prepare(`UPDATE project_tasks SET status=?,fulfilled=?,updated_at=?
             WHERE corporation=? AND project_id=? AND id=? AND ${guard}`).bind(status, quantity, now, ...key(project), id, ...scope)]);
@@ -174,6 +208,13 @@ export async function changeTask(db, project, member, id, input) {
 
 async function linkOrder(db, project, member, task, tasks, input) {
     managerOnly(member);
+    if (task.sourceJob) {
+        if (!input.proposalId) throw new Problem(409, "Link imported production through its approved work proposal.");
+        const { orderId } = await convertProposal(db, project, member, input, uuid(input.proposalId, "proposal ID"),
+            { taskId: task.id, orderId: uuid(input.orderId, "order ID") });
+        const current = await db.prepare("SELECT revision FROM corporate_projects WHERE corporation=? AND id=?").bind(...key(project)).first();
+        return { id: project.id, revision: current.revision, orderId };
+    }
     if (project.status !== "active" || !project.approval || project.approval.planRevision !== project.plan_revision) {
         throw new Problem(409, "Activate the approved project before linking work orders.");
     }

@@ -54,24 +54,34 @@ class WorkspaceClientTest {
             assertTrue(web.board().member().manager());
             var build = request("Retriever");
             web.post("/api/orders", build);
-            var requested = order(desktop.board(), build.id());
+            assertNull(order(desktop.board(), build.id()).history());
+            var requested = desktop.detail(build.id(), null).order();
             assertEquals(build.due(), requested.due());
             assertEquals(build.notes(), requested.notes());
             assertTrue(requested.actions().isEmpty());
             web.change(build.id(), "APPROVED");
-            var approved = order(desktop.board(), build.id());
+            var approved = desktop.detail(build.id(), null).order();
             web.change(build.id(), "PRODUCTION");
             assertThrows(WorkspaceClient.Conflict.class, () -> change(desktop, approved, "PRODUCTION"));
             assertEquals("PRODUCTION", order(desktop.board(), build.id()).status());
             web.change(build.id(), "APPROVED");
-            change(desktop, order(desktop.board(), build.id()), "PRODUCTION");
+            change(desktop, desktop.detail(build.id(), null).order(), "PRODUCTION");
             assertEquals(before.member().pilot(), order(web.board(), build.id()).assignee().longValue());
-            change(desktop, order(desktop.board(), build.id()), "READY");
+            change(desktop, desktop.detail(build.id(), null).order(), "READY");
             web.change(build.id(), "TRANSIT");
             assertEquals("TRANSIT", order(desktop.board(), build.id()).status());
             web.change(build.id(), "DELIVERED");
             web.change(build.id(), "COMPLETE");
-            var completed = order(desktop.board(), build.id());
+            assertTrue(desktop.board().orders().stream().noneMatch(row -> row.id().equals(build.id())));
+            String historyCursor = null;
+            boolean foundClosedOrder = false;
+            do {
+                var page = desktop.history(historyCursor);
+                foundClosedOrder = page.board().orders().stream().anyMatch(row -> row.id().equals(build.id()) && row.closed());
+                historyCursor = page.next();
+            } while (!foundClosedOrder && historyCursor != null);
+            assertTrue(foundClosedOrder);
+            var completed = desktop.detail(build.id(), null).order();
             assertTrue(completed.closed());
             assertEquals(order(web.board(), build.id()).history(), completed.history());
             assertEquals(9, completed.history().size());
@@ -81,7 +91,7 @@ class WorkspaceClientTest {
             desktop.create(delivery);
             assertEquals(1, web.board().orders().stream().filter(o -> o.id().equals(delivery.id())).count());
             assertEquals(delivery.destination(), order(web.board(), delivery.id()).destination());
-            change(desktop, order(desktop.board(), delivery.id()), "CANCELLED");
+            change(desktop, desktop.detail(delivery.id(), null).order(), "CANCELLED");
             assertEquals("CANCELLED", order(web.board(), delivery.id()).status());
 
             String mineral = "Test mineral " + UUID.randomUUID();
@@ -92,7 +102,7 @@ class WorkspaceClientTest {
             desktop.create(planned);
             web.post("/api/stock", Map.of("item", mineral, "quantity", 3, "previous", 0));
             desktop.reserve(order(desktop.board(), planned.id()));
-            var allocated = order(desktop.board(), planned.id());
+            var allocated = desktop.detail(planned.id(), null).order();
             assertEquals("20.00", allocated.plan().estimate().get("Materials"));
             assertEquals(3, allocated.reserved().get(mineral));
             javax.swing.SwingUtilities.invokeAndWait(() -> {

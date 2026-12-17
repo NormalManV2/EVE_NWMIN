@@ -50,7 +50,9 @@ tasks.register<JavaExec>("runDesktop") {
 val cliDistribution = tasks.named<Sync>("installDist")
 val desktopLibraries = cliDistribution.map { it.destinationDir.resolve("lib") }
 val appJar = tasks.named<Jar>("jar").flatMap { it.archiveFileName }
-val installerDirectory = layout.buildDirectory.dir("installer")
+val installerDirectory = providers.gradleProperty("windowsInstallerOutput")
+    .map { project.file(it) }
+    .orElse(layout.buildDirectory.dir("installer").map { it.asFile })
 val installerIcon = layout.projectDirectory.file("packaging/nwmin.ico")
 val installerVersion = version.toString().substringBefore('-')
 val packagingJdk = providers.environmentVariable("JAVA_HOME").orElse(providers.systemProperty("java.home"))
@@ -78,7 +80,7 @@ tasks.register<Exec>("windowsInstaller") {
             "--main-jar", appJar.get(),
             "--main-class", desktopMain,
             "--add-modules", "java.desktop,java.net.http,java.prefs,java.sql,jdk.httpserver,jdk.crypto.ec",
-            "--dest", installerDirectory.get().asFile.absolutePath,
+            "--dest", installerDirectory.get().absolutePath,
             "--win-per-user-install",
             "--win-menu",
             "--win-upgrade-uuid", "71073092-30f9-433d-ac16-41e283f9ca19"

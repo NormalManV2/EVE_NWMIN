@@ -158,7 +158,8 @@ function requirementTable(requirements) {
 function recipeRow(recipe) {
     const detail = node("details");
     detail.id = `plan-recipe-${recipe.blueprintTypeId}-${recipe.activity}`;
-    const availability = recipe.blueprint.uncoveredRuns ? `${amount(recipe.blueprint.uncoveredRuns)} runs need a blueprint` : "Blueprint runs covered";
+    const availability = recipe.blueprint.uncoveredRuns ? `${amount(recipe.blueprint.uncoveredRuns)} runs lack modeled blueprint capacity` :
+        "Modeled blueprint capacity covers runs";
     detail.append(node("summary", `${activityNames[recipe.activity]} · ${recipe.blueprintName ?? recipe.blueprintTypeId} · ${amount(recipe.runs)} runs · ${availability}`),
         node("p", `${amount(recipe.baseDurationSeconds)} base activity seconds`));
     for (const [heading, lines] of [

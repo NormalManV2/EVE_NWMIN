@@ -1,6 +1,7 @@
 import { Problem } from "./http.js";
 import { actualStatus, checkRevision, commit, editOnly, key, managerOnly, select, tasksFor, text, uuid, whole } from "./project-store.js";
 import { readPlan } from "./projects.js";
+import { industrialJobReferences } from "./industrial-eligibility.js";
 
 const kinds = ["stock", "original", "copy"];
 const fields = `id,project_id AS projectId,plan_revision AS planRevision,task_id AS taskId,job_id AS jobId,order_id AS orderId,
@@ -16,32 +17,32 @@ const checkedArray = input => {
     return input;
 };
 
-async function scopeData(db, project) {
+const safeQuantity = value => {
+    const quantity = BigInt(value ?? 0);
+    if (quantity < 0n || quantity > BigInt(Number.MAX_SAFE_INTEGER)) throw new Problem(422, "Allocation quantities exceed the safe integer range.");
+    return Number(quantity);
+};
+
+async function requirements(db, project, inputs = null) {
     const scope = await db.prepare(`SELECT r.type_id AS typeId,r.required,t.name,t.name_key AS nameKey,
             (SELECT count(*) FROM sde_types n WHERE n.snapshot=c.snapshot AND n.name_key=t.name_key) AS matches
             FROM project_resource_scope r LEFT JOIN sde_catalog c ON c.id=1
-            LEFT JOIN sde_types t ON t.snapshot=c.snapshot AND t.type_id=r.type_id WHERE r.corporation=? AND r.project_id=?`).bind(...key(project)).all();
+            LEFT JOIN sde_types t ON t.snapshot=c.snapshot AND t.type_id=r.type_id WHERE r.corporation=? AND r.project_id=?
+            AND (? IS NULL OR r.type_id IN (SELECT value FROM json_each(?)))`)
+        .bind(...key(project), inputs === null ? null : 1, JSON.stringify(inputs?.filter(line => line?.kind === "stock").map(line => Number(line.typeId)) ?? [])).all();
     const names = scope.results.filter(row => row.matches === 1).map(row => row.nameKey);
-    const [committed, balances, blueprints, plan, tasks, legacy] = await Promise.all([
-        db.prepare(`SELECT ${fields} FROM resource_allocations WHERE corporation=? AND project_id=? AND
-            (status IN ('reserved','consumed','proposed') OR (kind='original' AND status='released' AND action IN ('consume','order_blueprint_fulfilled')))
-            ORDER BY created_at,id LIMIT 2001`).bind(...key(project)).all(),
+    const exactNames = inputs?.filter(line => line?.kind === "stock" && typeof line.stockName === "string").map(line => line.stockName) ?? [];
+    const [balances, plan, tasks] = await Promise.all([
         db.prepare(`SELECT item,quantity,available,order_reserved,project_reserved FROM stock_balance WHERE corporation=?
-            AND (lower(trim(item)) IN (SELECT value FROM json_each(?)) OR length(CAST(item AS BLOB))>length(item))
+            AND (lower(trim(item)) IN (SELECT value FROM json_each(?)) OR item IN (SELECT value FROM json_each(?))
+                OR (? AND length(CAST(item AS BLOB))>length(item)))
             ORDER BY item LIMIT 1001`)
-            .bind(project.corporation, JSON.stringify(names)).all(),
-        db.prepare(`SELECT id,blueprint_type_id AS typeId,kind,remaining_capacity AS remainingCapacity,reserved_capacity AS reservedCapacity,
-            available_capacity AS availableCapacity,consumed_runs AS consumedRuns,location,status,me,te FROM blueprint_capacity
-            WHERE corporation=? AND archived_at IS NULL ORDER BY blueprint_type_id,id LIMIT 2001`).bind(project.corporation).all(),
+            .bind(project.corporation, JSON.stringify(names), JSON.stringify(exactNames),
+                Number(inputs === null || inputs.some(line => line?.kind === "stock" && line.stockName == null))).all(),
         project.plan_revision === null ? null : readPlan(db, project, project.plan_revision),
-        tasksFor(db, project.corporation, [project.id]),
-        db.prepare(`SELECT type_id AS typeId,sum(CASE WHEN status='COMPLETE' THEN quantity ELSE 0 END) AS consumed,
-            sum(CASE WHEN status<>'COMPLETE' THEN quantity ELSE 0 END) AS reserved FROM project_legacy_commitments
-            WHERE corporation=? AND project_id=? GROUP BY type_id`).bind(...key(project)).all()
+        tasksFor(db, project.corporation, [project.id], { reservations: false })
     ]);
-    if (balances.results.length > 1000 || blueprints.results.length > 2000 || committed.results.length > 2000) {
-        throw new Problem(422, "Allocation preview exceeds its stock, blueprint, or commitment limit.");
-    }
+    if (balances.results.length > 1000) throw new Problem(422, "This material lookup exceeds the stock name resolution limit.");
     const blueprintNeeds = new Map();
     for (const recipe of plan?.snapshot.production ?? []) {
         const row = blueprintNeeds.get(recipe.blueprintTypeId) ?? { typeId: recipe.blueprintTypeId, name: recipe.blueprintName, runs: 0, originals: 0, copyRuns: 0 };
@@ -52,55 +53,112 @@ async function scopeData(db, project) {
     }
     const normalized = name => name.trim().toLowerCase();
     const stock = scope.results.map(row => ({ ...row, entries: row.matches === 1 ? balances.results.filter(s => normalized(s.item) === row.nameKey) : [] }));
-    return { stock, blueprints: blueprints.results, committed: committed.results, blueprintNeeds, plan: plan?.snapshot,
-        tasks: new Map(tasks.map(task => [task.id, task])), legacy: new Map(legacy.results.map(row => [row.typeId, row])), normalized };
+    const blueprints = inputs === null ? [] : (await db.prepare(`SELECT id,blueprint_type_id AS typeId,kind FROM corporate_blueprints
+        WHERE corporation=? AND archived_at IS NULL AND id IN (SELECT value FROM json_each(?))`)
+        .bind(project.corporation, JSON.stringify(inputs.map(line => line?.blueprintId).filter(Boolean))).all()).results;
+    return { stock, blueprints, blueprintNeeds, plan: plan?.snapshot, tasks: new Map(tasks.map(task => [task.id, task])) };
 }
 
-function totalRows(data, predicate) {
-    const value = data.committed.filter(predicate).reduce((sum, row) => sum + BigInt(row.quantity), 0n);
-    if (value > BigInt(Number.MAX_SAFE_INTEGER)) throw new Problem(422, "Allocation quantities exceed the safe integer range.");
-    return Number(value);
+export async function coordinationAllocations(db, project, explicit) {
+    return allocationOverview(db, project, { explicit, coordination: true });
 }
 
-export async function previewAllocations(db, project) {
-    const data = await scopeData(db, project);
+export async function previewAllocations(db, project, after = "") {
+    return allocationOverview(db, project, { after });
+}
+
+export async function activeAllocationPage(db, project, after) {
+    const { results } = await db.prepare(`SELECT ${fields} FROM resource_allocations WHERE corporation=? AND project_id=?
+        AND status IN ('reserved','proposed') AND id>? ORDER BY id LIMIT 101`).bind(...key(project), after).all();
+    return { allocations: results.slice(0, 100), nextAllocation: results.length > 100 ? results[99].id : null };
+}
+
+async function allocationOverview(db, project, { after, explicit, coordination = false }) {
+    const [data, references, totals, legacy, page] = await Promise.all([
+        requirements(db, project), industrialJobReferences(db, ...key(project)),
+        db.prepare(`SELECT type_id AS typeId,kind,status,order_id IS NULL AS projectHold,
+            CASE WHEN plan_revision IS ? AND kind<>'stock' THEN job_id END AS jobId,
+            plan_revision IS ? AS currentRevision, CAST(sum(quantity) AS TEXT) AS quantity
+            FROM resource_allocations WHERE corporation=? AND project_id=?
+            AND (status IN ('reserved','consumed','proposed') OR (kind='original' AND status='released'
+                AND action IN ('consume','order_blueprint_fulfilled')))
+            GROUP BY type_id,kind,status,projectHold,jobId,currentRevision`).bind(project.plan_revision, project.plan_revision, ...key(project)).all(),
+        db.prepare(`SELECT type_id AS typeId,
+            CAST(sum(CASE WHEN status IN ('COMPLETE','CANCELLED') THEN quantity ELSE 0 END) AS TEXT) AS consumed,
+            CAST(sum(CASE WHEN status NOT IN ('COMPLETE','CANCELLED') THEN quantity ELSE 0 END) AS TEXT) AS reserved
+            FROM project_legacy_commitments WHERE corporation=? AND project_id=? GROUP BY type_id`).bind(...key(project)).all(),
+        coordination ? db.prepare(`SELECT ${fields} FROM resource_allocations WHERE corporation=? AND project_id=?
+            AND status='reserved' AND kind='stock' AND order_id IS NULL AND plan_revision IS ?
+            AND (? IS NULL OR id IN (SELECT value FROM json_each(?))) ORDER BY id LIMIT 2001`)
+            .bind(...key(project), project.plan_revision, explicit ? 1 : null, JSON.stringify(explicit ?? [])).all() :
+            activeAllocationPage(db, project, after)
+    ]);
+    const [inventory, capacity] = await db.batch([
+        db.prepare(`SELECT id,blueprint_type_id AS typeId,kind,remaining_capacity AS remainingCapacity,reserved_capacity AS reservedCapacity,
+            available_capacity AS availableCapacity,consumed_runs AS consumedRuns,location,status,me,te FROM blueprint_capacity
+            WHERE corporation=? AND archived_at IS NULL AND blueprint_type_id IN (SELECT value FROM json_each(?))
+            ORDER BY blueprint_type_id,id LIMIT 201`).bind(project.corporation, JSON.stringify([...data.blueprintNeeds.keys()])),
+        db.prepare(`SELECT blueprint_type_id AS typeId,kind,CAST(sum(available_capacity) AS TEXT) AS quantity FROM blueprint_capacity
+            WHERE corporation=? AND archived_at IS NULL AND blueprint_type_id IN (SELECT value FROM json_each(?))
+            GROUP BY blueprint_type_id,kind`).bind(project.corporation, JSON.stringify([...data.blueprintNeeds.keys()]))
+    ]);
+    const totalsByType = new Map();
+    for (const row of totals.results) {
+        if (!totalsByType.has(row.typeId)) totalsByType.set(row.typeId, []);
+        totalsByType.get(row.typeId).push(row);
+    }
+    const sum = (rows, predicate, base = 0) =>
+        safeQuantity(rows.filter(predicate).reduce((total, row) => total + BigInt(row.quantity), BigInt(base)));
+    const legacyByType = new Map(legacy.results.map(row => [row.typeId, row]));
     const stock = data.stock.map(row => {
-        const same = allocation => allocation.kind === "stock" && allocation.typeId === row.typeId;
-        const legacy = data.legacy.get(row.typeId);
-        const projectReserved = totalRows(data, a => same(a) && a.status === "reserved" && a.orderId === null);
-        const orderReserved = (legacy?.reserved ?? 0) + totalRows(data, a => same(a) && a.status === "reserved" && a.orderId !== null);
-        const consumed = (legacy?.consumed ?? 0) + totalRows(data, a => same(a) && a.status === "consumed");
-        return { ...row, projectReserved, orderReserved, consumed, proposed: totalRows(data, a => same(a) && a.status === "proposed"),
+        const rows = (totalsByType.get(row.typeId) ?? []).filter(a => a.kind === "stock");
+        const legacy = legacyByType.get(row.typeId);
+        const projectReserved = sum(rows, a => a.status === "reserved" && a.projectHold);
+        const orderReserved = sum(rows, a => a.status === "reserved" && !a.projectHold, legacy?.reserved);
+        const consumed = sum(rows, a => a.status === "consumed", legacy?.consumed);
+        return { ...row, projectReserved, orderReserved, consumed, proposed: sum(rows, a => a.status === "proposed"),
             unfulfilled: Math.max(0, row.required - projectReserved - orderReserved - consumed),
-            available: row.entries.reduce((sum, entry) => sum + entry.available, 0),
+            available: safeQuantity(row.entries.reduce((total, entry) => total + BigInt(entry.available), 0n)),
             issue: row.matches !== 1 ? "Ambiguous or unresolved catalog name" : !row.entries.length ? "No matching stock entry" : null };
     });
     const blueprints = [...data.blueprintNeeds.values()].map(need => {
-        const entries = data.blueprints.filter(b => b.typeId === need.typeId);
-        const reservedOriginals = totalRows(data, row => row.typeId === need.typeId && row.kind === "original" && row.status === "reserved");
-        const reservedRuns = totalRows(data, row => row.typeId === need.typeId && row.kind === "copy" && row.status === "reserved");
-        const consumedRuns = totalRows(data, row => row.typeId === need.typeId && row.kind === "copy" && row.status === "consumed");
-        const relevant = data.committed.filter(row => row.typeId === need.typeId && row.kind !== "stock");
+        const entries = inventory.results.slice(0, 200).filter(b => b.typeId === need.typeId);
+        const rows = totalsByType.get(need.typeId) ?? [];
+        const reservedOriginals = sum(rows, row => row.kind === "original" && row.status === "reserved");
+        const reservedRuns = sum(rows, row => row.kind === "copy" && row.status === "reserved");
+        const consumedRuns = sum(rows, row => row.kind === "copy" && row.status === "consumed");
+        const relevant = rows.filter(row => row.kind !== "stock" && row.currentRevision);
         const jobs = (data.plan?.jobs ?? []).filter(job => job.blueprintTypeId === need.typeId);
         const projectOriginal = relevant.some(row => row.kind === "original" && row.status === "reserved" && !row.jobId);
-        const unconstrainedRuns = relevant.filter(row => row.kind === "copy" && !row.jobId && ["reserved", "consumed"].includes(row.status))
-            .reduce((sum, row) => sum + row.quantity, 0);
-        const uncoveredRuns = jobs.reduce((sum, job) => {
+        const unconstrainedRuns = sum(relevant, row => row.kind === "copy" && !row.jobId && ["reserved", "consumed"].includes(row.status));
+        const uncoveredRuns = jobs.reduce((total, job) => {
             const matching = relevant.filter(row => row.jobId === job.id);
             if (matching.some(row => row.kind === "original" &&
-                (row.status === "reserved" || ["consume", "order_blueprint_fulfilled"].includes(row.action)))) return sum;
-            const copies = matching.filter(row => row.kind === "copy" && ["reserved", "consumed"].includes(row.status))
-                .reduce((total, row) => total + row.quantity, 0);
-            return sum + Math.max(0, job.runs - copies);
+                ["reserved", "released"].includes(row.status))) return total;
+            const copies = sum(matching, row => row.kind === "copy" && ["reserved", "consumed"].includes(row.status));
+            return total + Math.max(0, job.runs - copies);
         }, 0);
-        return { ...need, entries, reservedOriginals, reservedRuns, consumedRuns,
+        const available = kind => safeQuantity(capacity.results.find(row => row.typeId === need.typeId && row.kind === kind)?.quantity);
+        return { ...need, entries, availableOriginals: available("original"), availableRuns: available("copy"),
+            reservedOriginals, reservedRuns, consumedRuns,
             unfulfilled: jobs.length ? projectOriginal ? 0 : Math.max(0, uncoveredRuns - unconstrainedRuns) :
                 reservedOriginals ? 0 : Math.max(0, need.runs - reservedRuns - consumedRuns) };
     });
-    return { eligible: Boolean(eligible(project)), planRevision: project.plan_revision, allocations: data.committed.filter(row => row.status !== "released"),
-        stock, blueprints, ready: stock.every(row => !row.unfulfilled) && blueprints.every(row => !row.unfulfilled),
+    const jobs = (data.plan?.jobs ?? []).map(job => {
+        const task = [...data.tasks.values()].find(task => task.sourceJob === job.id && task.planRevision === project.plan_revision);
+        const completed = task && actualStatus(task) === "completed";
+        const compatibleHolds = references.holds.filter(hold => hold.jobId === job.id && hold.taskId === (task?.id ?? null));
+        return { id: job.id, blueprintTypeId: job.blueprintTypeId, runs: job.runs, compatibleHolds,
+            blueprintReady: Boolean(completed || compatibleHolds.length),
+            facilityIds: references.facilities.filter(f => f.jobId === job.id).map(f => f.facilityId) };
+    });
+    const allocations = coordination ? { allocations: page.results.slice(0, 2000), candidatesTruncated: page.results.length > 2000 } : page;
+    return { eligible: Boolean(eligible(project)), planRevision: project.plan_revision, ...allocations,
+        blueprintEntriesLimited: inventory.results.length > 200,
+        stock, blueprints, ready: stock.every(row => !row.unfulfilled) &&
+            (jobs.length ? jobs.every(job => job.blueprintReady) : blueprints.every(row => !row.unfulfilled)),
         tasks: [...data.tasks.values()].map(task => ({ id: task.id, title: task.title, orderId: task.order?.id ?? null, sourceJob: task.sourceJob })),
-        jobs: (data.plan?.jobs ?? []).map(job => ({ id: job.id, blueprintTypeId: job.blueprintTypeId, runs: job.runs })) };
+        jobs };
 }
 
 function prepareLine(data, input) {
@@ -201,13 +259,14 @@ export async function changeAllocations(db, project, member, input) {
     if (input.planRevision !== project.plan_revision) throw new Problem(409, "Refresh the selected plan revision.");
     const reason = text(input.reason, "an allocation reason", 600, true);
     if (input.partial !== undefined && (operation !== "reserve" || typeof input.partial !== "boolean")) throw new Problem(400, "Partial allocation is available for reserve requests.");
-    const data = await scopeData(db, project);
     let commands;
     let extra = "";
     let args = [];
     if (operation === "reserve" || operation === "propose") {
         assertEligible(project);
-        const lines = checkedArray(input.items).map(line => prepareLine(data, line));
+        const inputs = checkedArray(input.items);
+        const data = await requirements(db, project, inputs);
+        const lines = inputs.map(line => prepareLine(data, line));
         const identities = lines.map(line => line.stockName === null ? `blueprint/${line.blueprintId}` : `stock/${line.typeId}`);
         if (new Set(identities).size !== identities.length) throw new Problem(400, "Use one line per stock type or physical blueprint in a bulk request.");
         if (operation === "propose" && lines.some(line => line.quantity > line.limit)) throw new Problem(409, "The proposed quantity exceeds the requirement.");
@@ -215,7 +274,8 @@ export async function changeAllocations(db, project, member, input) {
             ...(input.partial !== true ? [verifyCount(db, project, scope, request, lines.length)] : [])];
     } else {
         const id = uuid(input.allocationId, "allocation ID");
-        const current = data.committed.find(row => row.id === id);
+        const current = await db.prepare(`SELECT ${fields} FROM resource_allocations WHERE corporation=? AND project_id=? AND id=?`)
+            .bind(...key(project), id).first();
         if (!current || !["reserved", "proposed"].includes(current.status)) throw new Problem(409, "Choose an open allocation.");
         if (current.orderId) throw new Problem(409, "Settle transferred resources through the linked work order.");
         let { quantity, taskId } = current;
@@ -228,13 +288,14 @@ export async function changeAllocations(db, project, member, input) {
                 assertEligible(project);
                 if (current.planRevision !== project.plan_revision) throw new Problem(409, "Release this historical allocation before increasing it.");
             }
-            if (current.kind !== "stock" && current.jobId) {
-                const line = prepareLine(data, { ...current, quantity });
+            const resizing = { ...current, quantity };
+            if ((status === "proposed" || quantity > current.quantity) && current.kind !== "stock" && current.jobId) {
+                const line = prepareLine(await requirements(db, project, [resizing]), resizing);
                 if (quantity > line.limit) throw new Problem(409, "Capacity exceeds the approved requirement.");
             }
             status = "reserved";
-            if (current.kind === "stock") {
-                const line = prepareLine(data, { ...current, quantity });
+            if ((current.status === "proposed" || quantity > current.quantity) && current.kind === "stock") {
+                const line = prepareLine(await requirements(db, project, [resizing]), resizing);
                 extra = `AND EXISTS (SELECT 1 FROM sde_catalog c JOIN sde_types t ON t.snapshot=c.snapshot AND t.type_id=? AND t.name_key=?
                     WHERE c.id=1 AND (SELECT count(*) FROM sde_types n WHERE n.snapshot=c.snapshot AND n.name_key=t.name_key)=1)`;
                 args = [line.typeId, line.nameKey];
@@ -242,13 +303,17 @@ export async function changeAllocations(db, project, member, input) {
         }
         if (operation === "transfer") {
             assertEligible(project);
-            if (current.kind !== "stock" || status !== "reserved") throw new Problem(409, "Transfer a reserved stock allocation.");
+            if (current.kind !== "stock" || status !== "reserved" || current.planRevision !== project.plan_revision) {
+                throw new Problem(409, "Transfer a reserved stock allocation from the approved revision.");
+            }
             orderId = uuid(input.orderId, "order ID");
-            taskId = [...data.tasks.values()].find(task => task.order?.id === orderId)?.id;
+            const target = await db.prepare(`SELECT id FROM project_tasks WHERE corporation=? AND project_id=? AND order_id=?`)
+                .bind(...key(project), orderId).first();
+            taskId = target?.id;
             if (!taskId || (current.taskId && current.taskId !== taskId)) throw new Problem(409, "Choose a compatible work order linked to this project task.");
         }
         if (operation === "consume") {
-            const task = data.tasks.get(taskId);
+            const [task] = taskId ? await tasksFor(db, project.corporation, [project.id], { reservations: false, taskId }) : [];
             if (status !== "reserved" || !task || actualStatus(task) !== "completed" || (current.kind === "stock" && task.order)) {
                 throw new Problem(409, "Confirm fulfillment on the associated task before settling this allocation.");
             }

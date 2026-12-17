@@ -1,8 +1,6 @@
 import { Problem } from "./http.js";
 import { PlanningError } from "./production-planner.js";
-
-const skillKey = name => name.trim().toLowerCase();
-const expiryMs = 30 * 86400000;
+import { eligibility, poolCoversJob, producerSnapshot } from "./industrial-eligibility.js";
 
 export async function producerCapacity(db, corporation, pools, now) {
     const { results } = await db.prepare(`SELECT p.pilot,p.name,p.skills,p.source,p.updated,p.slots,p.jobs,p.untilUtc,p.base
@@ -16,34 +14,7 @@ export async function producerCapacity(db, corporation, pools, now) {
         for (const row of known) requiredPools.set(row.name.toLowerCase(), JSON.parse(row.requirements));
         if (configured.some(name => !requiredPools.has(name.toLowerCase()))) throw new Problem(400, "A selected producer pool is unavailable.");
     }
-    return { requiredPools, producers: results.map(profile => ({ ...profile,
-        skills: new Map(Object.entries(JSON.parse(profile.skills)).map(([name, level]) => [skillKey(name), level])),
-        stale: !Number.isFinite(Date.parse(profile.updated)) || Date.parse(profile.updated) < now - expiryMs,
-        free: Date.parse(profile.untilUtc) > now ? Math.max(0, (profile.slots ?? 0) - profile.jobs) : 0 })) };
-}
-
-export function eligibility(job, producers, pool) {
-    const requirements = new Map();
-    const skills = [...job.requiredSkills.map(skill => [skill.name, skill.level]), ...Object.entries(job.modifiers.skills), ...Object.entries(pool ?? {})];
-    for (const [name, level] of skills) if (level > 0) {
-        const key = name === null ? null : skillKey(name);
-        requirements.set(key, Math.max(requirements.get(key) ?? 0, level));
-    }
-    const candidates = [];
-    const counts = { eligible: 0, unknownSkills: 0, staleSkills: 0, insufficientSkills: 0, occupiedSlots: 0, availableSlots: 0 };
-    for (const pilot of producers) {
-        if (pilot.stale) { counts.staleSkills++; continue; }
-        if ([...requirements].some(([key, level]) => pilot.skills.has(key) && pilot.skills.get(key) < level)) {
-            counts.insufficientSkills++;
-            continue;
-        }
-        if ([...requirements.keys()].some(key => !pilot.skills.has(key))) { counts.unknownSkills++; continue; }
-        counts.eligible++;
-        counts.occupiedSlots += pilot.jobs;
-        counts.availableSlots += pilot.free;
-        if (pilot.free) candidates.push(pilot);
-    }
-    return { candidates, counts };
+    return { requiredPools, producers: results.map(profile => producerSnapshot(profile, now)) };
 }
 
 function earliestLane(ledger, id, count, jobCount) {
@@ -82,7 +53,8 @@ export function scheduleProduction(plan, facilities, capacity, options, member, 
         let theoreticalEnd = 0;
         for (const job of recipe.jobs) {
             const poolName = options.pools[job.activity] ?? null;
-            const { candidates, counts } = eligibility(job, capacity.producers, capacity.requiredPools.get(poolName?.toLowerCase()));
+            const pool = capacity.requiredPools.get(poolName?.toLowerCase());
+            const { candidates, counts, blockers: producerBlockers } = eligibility(job, capacity.producers, pool);
             const facility = facilityMap.get(job.facilityId);
             const slots = facility?.activities[job.activity]?.slots;
             theoreticalEnd = Math.max(theoreticalEnd, sumTime(earliest, job.durationSeconds));
@@ -92,6 +64,7 @@ export function scheduleProduction(plan, facilities, capacity, options, member, 
             else if (job.materials.some(material => requirements.get(material.typeId)?.unresolvedQuantity)) reason = "MATERIAL_SHORTAGE";
             else if (!job.blueprint.recordId) reason = "BLUEPRINT_UNAVAILABLE";
             else if (!slots) reason = "FACILITY_CAPACITY_UNKNOWN";
+            else if (poolName && !poolCoversJob(job, pool)) reason = "PRODUCER_POOL_REQUIREMENTS";
             else if (!candidates.length) reason = "NO_CONFIRMED_PRODUCER";
             else {
                 const blueprint = earliestLane(blueprintLanes, job.blueprint.recordId, job.blueprint.parallelUnits, jobCount);
@@ -112,7 +85,7 @@ export function scheduleProduction(plan, facilities, capacity, options, member, 
             }
             if (reason) blockers.add(reason);
             groupEnd = proposed && groupEnd !== null ? Math.max(groupEnd, proposed.endSeconds) : null;
-            jobs.push({ ...job, prerequisiteRecipeIds, producers: { ...counts, pool: poolName }, earliestTheoreticalStartSeconds: earliest,
+            jobs.push({ ...job, prerequisiteRecipeIds, producers: { ...counts, pool: poolName, blockers: producerBlockers }, earliestTheoreticalStartSeconds: earliest,
                 proposed, scheduleBlocker: reason });
         }
         groupEnds.set(recipe.id, groupEnd);

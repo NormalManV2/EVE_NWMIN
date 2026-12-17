@@ -1,5 +1,6 @@
 import { Problem } from "./http.js";
 import { costFields, jobTypes } from "../public/job-types.js";
+import { idPattern, text } from "./project-store.js";
 
 export function quantities(values = {}) {
     if (!values || typeof values !== "object" || Array.isArray(values)) throw new Problem(400, "Invalid materials list.");
@@ -72,10 +73,74 @@ export async function stockLevel(db, member, input) {
     return result.results[0];
 }
 
+const expenditureStates = ["PRODUCTION", "BATCHES", "READY", "TRANSIT", "DELIVERED", "COMPLETE", "CANCELLED"];
+const recordableOrder = `(${expenditureStates.map(status => `'${status}'`).join(",")})`;
+
+export function orderExpenditurePermission(order, member) {
+    return member.manager ? expenditureStates.includes(order.status) :
+        order.status === "COMPLETE" && order.requester === member.pilot && order.actual === null;
+}
+
+async function recordOrderExpenditure(db, member, id, input) {
+    if (!Number.isSafeInteger(input.revision) || input.revision < 1 ||
+        (input.requestId !== undefined && (typeof input.requestId !== "string" || !idPattern.test(input.requestId)))) {
+        throw new Problem(400, "Enter a valid order revision and expenditure request ID.");
+    }
+    const requestId = input.requestId ?? `legacy/${member.pilot}/${input.revision}`;
+    if (!input.costs || !costFields.some(field => Object.hasOwn(input.costs, field) && input.costs[field] !== "" && input.costs[field] != null)) {
+        throw new Problem(400, "Enter a supported expenditure amount or an explicit zero.");
+    }
+    const values = costs(input.costs);
+    const resulting = JSON.stringify(Object.fromEntries(Object.entries(values).map(([field, amount]) => {
+        const [units, cents = ""] = amount.split(".");
+        return [field, `${BigInt(units)}.${cents.padEnd(2, "0")}`];
+    })));
+    const reason = text(input.reason ?? "", "an expenditure reason", 1000) || null;
+    const replay = async () => {
+        const row = await db.prepare(`SELECT id,actor,order_revision,resulting,reason FROM order_expenditure_events
+            WHERE corporation=? AND order_id=? AND request_id=?`).bind(member.corporation, id, requestId).first();
+        if (!row) return null;
+        if (row.actor !== member.pilot || row.order_revision !== input.revision || row.resulting !== resulting || row.reason !== reason) {
+            throw new Problem(409, "This expenditure request ID is already in use.");
+        }
+        return { id, eventId: row.id };
+    };
+    const existing = await replay();
+    if (existing) return existing;
+    const order = await db.prepare("SELECT revision,actual,status,requester FROM orders WHERE corporation=? AND id=?")
+        .bind(member.corporation, id).first();
+    if (!order) throw new Problem(404, "Order not found.");
+    if (order.revision !== input.revision || !orderExpenditurePermission(order, member)) {
+        const repeated = await replay();
+        if (repeated) return repeated;
+        if (order.revision !== input.revision) throw new Problem(409, "Order changed. Refresh before recording expenditure.");
+        throw new Problem(403, "A corporation manager is required for this expenditure.");
+    }
+    if ((order.actual !== null || order.status !== "COMPLETE") && !reason) {
+        throw new Problem(400, "Enter a reason for this correction or expenditure on unfinished work.");
+    }
+    const eventId = crypto.randomUUID();
+    const row = await db.prepare(`INSERT INTO order_expenditure_events
+            (corporation,id,order_id,project_id,order_revision,request_id,classification,previous,resulting,actor,actor_name,reason,recorded_at)
+        SELECT o.corporation,?,o.id,t.project_id,o.revision,?,
+            CASE WHEN o.actual IS NULL THEN 'recorded' ELSE 'corrected' END,o.actual,?,?,?,?,?
+        FROM orders o LEFT JOIN project_tasks t ON t.corporation=o.corporation AND t.order_id=o.id
+        WHERE o.corporation=? AND o.id=? AND o.revision=?
+            AND o.status IN ${recordableOrder}
+            AND (? OR (o.status='COMPLETE' AND o.actual IS NULL AND o.requester=?))
+        ON CONFLICT(corporation,order_id,request_id) DO NOTHING RETURNING id`)
+        .bind(eventId, requestId, resulting, member.pilot, member.name, reason, new Date().toISOString(),
+            member.corporation, id, input.revision, Number(member.manager), member.pilot).first();
+    if (row) return { id, eventId: row.id };
+    const repeated = await replay();
+    if (repeated) return repeated;
+    throw new Problem(409, "Order changed. Refresh before recording expenditure.");
+}
+
 export async function accountOrder(db, member, id, input) {
-    const actual = input.operation === "actual";
-    if (!actual && input.operation !== "reserve") throw new Problem(400,"Unknown operation.");
-    const assignment = actual ? "actual=?" : `reserved=(SELECT json_group_object(item,amount) FROM (
+    if (input.operation === "actual") return recordOrderExpenditure(db, member, id, input);
+    if (input.operation !== "reserve") throw new Problem(400,"Unknown operation.");
+    const assignment = `reserved=(SELECT json_group_object(item,amount) FROM (
         SELECT m.key AS item,max(0,min(m.value-coalesce((SELECT sum(a.quantity) FROM resource_allocations a WHERE a.corporation=orders.corporation
             AND a.order_id=orders.id AND a.status='reserved' AND a.stock_name=m.key),0),s.available+coalesce(old.value,0),
         CASE WHEN p.id IS NULL THEN m.value WHEN p.status NOT IN ('approved','active') OR p.approval IS NULL THEN coalesce(old.value,0)
@@ -92,10 +157,9 @@ export async function accountOrder(db, member, id, input) {
             (SELECT count(*) FROM sde_types n WHERE n.snapshot=c.snapshot AND n.name_key=t.name_key)=1
         LEFT JOIN project_resource_scope scope ON scope.corporation=p.corporation AND scope.project_id=p.id AND scope.type_id=t.type_id
         ) WHERE amount>0)`;
-    const state = actual ? "status='COMPLETE'" : "status IN ('REQUESTED','APPROVED','PRODUCTION','BATCHES')";
-    const args = actual ? [JSON.stringify(costs(input.costs))] : [];
     const updated = await db.prepare(`UPDATE orders SET ${assignment}, revision=revision+1 WHERE corporation=? AND id=? AND revision=?
-        AND (requester=? OR ?=1) AND ${state} RETURNING id`).bind(...args,member.corporation,id,input.revision,member.pilot,Number(member.manager)).first();
+        AND (requester=? OR ?=1) AND status IN ('REQUESTED','APPROVED','PRODUCTION','BATCHES') RETURNING id`)
+        .bind(member.corporation,id,input.revision,member.pilot,Number(member.manager)).first();
     if (!updated) throw new Problem(409,"Check ownership and order status, then refresh.");
     return updated;
 }
