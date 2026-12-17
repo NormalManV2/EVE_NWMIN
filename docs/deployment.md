@@ -29,11 +29,10 @@ npx wrangler d1 migrations list DB --remote --config wrangler.staging.local.json
 npx wrangler d1 migrations apply DB --remote --config wrangler.staging.local.jsonc
 ```
 
-Reuse `.wrangler/staging-preflight-sde/catalog.sql` after confirming its checksum and the source hashes in the staging report. The pinned release is `20261215T110706Z`, build `3844434`. With staging write approval and sufficient quota, import using the explicit config. Use only synthetic staging operational data. [Workspace import procedure](../workspace/README.md#load-the-shared-eve-item-catalog) · [Official EVE static data](https://developers.eveonline.com/docs/services/static-data/)
+Reuse the retained SQL and source artifacts for release `20261215T110706Z`, build `3844434`. For the approved Free-plan import, use the statement batches and checksum manifest in `workspace/.wrangler/staging-sde-20261215T110706Z`. Run the next outstanding batch from the repository root in its own UTC quota window. The runner checks account and database identity, reads account-wide D1 usage, verifies cumulative counts, and saves a completion checkpoint. Keep the snapshot inactive until all three batches pass and the final counts, SQLite quick check, and foreign-key integrity are verified. Activate with the saved, checksum-verified `activate.sql` using the same staging config after these checks. [Staging acceptance](staging-acceptance.md#beta-acceptance-import-estimate) · [Official EVE static data](https://developers.eveonline.com/docs/services/static-data/)
 
 ```powershell
-$sqlFile = '.wrangler/staging-preflight-sde/catalog.sql'
-npx wrangler d1 execute DB --remote --config wrangler.staging.local.jsonc --file $sqlFile
+& '.\workspace\.wrangler\staging-sde-20261215T110706Z\import-window.ps1' -Batch $nextBatch
 ```
 
 Run the following read checks against the staging binding. Expect 54,142 types, 5,164 blueprints, 19,331 activities, 66,015 entries and no foreign-key violations. Compare the installed trigger definitions with migrations `0010`, `0011` and `0013`, especially stock and blueprint guards, transfer and cancellation, and order settlement. After a quota-approved repeat import, compare the same snapshot and counts.
@@ -51,18 +50,24 @@ SELECT name, sql FROM sqlite_schema WHERE type = 'trigger'
     AND tbl_name IN ('resource_allocations', 'orders', 'stock', 'corporate_blueprints', 'project_activity');
 ```
 
-With separate staging candidate deployment and OAuth setup approval, deploy the frozen candidate and configure EVE sign-in via interactive prompts.
+### Staging EVE OAuth
+
+1. In **My Applications** on the EVE Developer Portal, create **WINTERCORE Staging** with callback `https://workspace-nwmin.normalplugins.com/auth/callback`. Choose **Authentication Only** if offered for sign-in and pairing alone. For optional skill import choose **Authentication & API Access** with only `esi-skills.read_skills.v1`. [EVE Developer Portal](https://developers.eveonline.com/applications) · [EVE SSO registration](https://developers.eveonline.com/docs/services/sso/)
+2. Obtain explicit approval to configure the existing staging Worker. Its authentication source matches the frozen candidate, so initial sign-in tests can use that version. A frozen candidate deployment is a separate release action.
+3. In an interactive PowerShell window in `workspace`, enter the staging client ID, client secret, and comma-separated manager character IDs at the Wrangler prompts. Review the staging target for each command. Keep credential values out of chat and logs.
 
 ```powershell
-npx wrangler deploy --config wrangler.staging.local.jsonc
-npx wrangler secret put EVE_CLIENT_ID --config wrangler.staging.local.jsonc
-npx wrangler secret put EVE_CLIENT_SECRET --config wrangler.staging.local.jsonc
-npx wrangler secret put NWMIN_MANAGERS --config wrangler.staging.local.jsonc
+$node = '..\.gradle\node-v22.24.0-win-x64\node.exe'
+$wrangler = '.\node_modules\wrangler\bin\wrangler.js'
+& $node $wrangler secret put EVE_CLIENT_ID --config wrangler.staging.local.jsonc
+& $node $wrangler secret put EVE_CLIENT_SECRET --config wrangler.staging.local.jsonc
+& $node $wrangler secret put NWMIN_MANAGERS --config wrangler.staging.local.jsonc
 ```
 
-Secret registration creates staging Worker versions. Include those version changes in rollout approval and record the active version after the final secret is installed.
+Secret registration creates staging Worker versions. Include those version changes in rollout approval. After configuration, confirm the active version and the presence of the expected secret names, then check that staging login redirects to EVE with the exact staging callback. Record only the result and version.
 
-The operator must complete EVE sign-in and consent in separate browser profiles for an approved manager, member, and outsider if available. The operator should also complete optional skill consent and pair the staging desktop from the signed-in workspace. Record role, result, and timestamps without copying session data, secrets or pairing codes into evidence.
+4. Sign in from staging in separate browser profiles using a manager and an ordinary NWMIN member. Both should reach the command center and the order board. Check the manager-only financial view at `/api/command-center/financial` on the staging origin. Expect HTTP 200 as manager, HTTP 403 as member, and HTTP 401 after signing out. If available, sign in as a non-NWMIN character and verify the callback denies entry.
+5. In the Windows test copy, set **Corporation** to the staging origin. In the signed-in staging browser choose **Pair desktop**, enter the code in the app within 90 seconds, and verify the expected character, role, and board. Verify a used code is rejected and the pairing can be restored with a new code. Record role, result, and timestamps without copying session data, secrets, or pairing codes into evidence.
 
 ## Acceptance and monitoring
 
