@@ -1,8 +1,8 @@
-# Nuclear Winter Mining INC | EVE Industry Workspace
+# WINTERCORE | Nuclear Winter Mining INC
 
-The 2.0 preview adds a shared corporation order board to the Windows desktop application and a browser workspace. The desktop app also includes moon-mining audits, inventory appraisal, production estimates, and hauling plans. The audit has a Java 21 command-line interface.
+WINTERCORE Industrial Core Beta 1 (`2.0.2-beta.1`) coordinates the Windows desktop app and corporation browser workspace. The desktop app includes moon-mining audits, inventory appraisal, production estimates, hauling plans, and the paired corporation order board. The audit also has a Java 21 command-line interface.
 
-See [WINTERCORE engineering progress](docs/WINTERCORE.md) for the implementation baseline and current milestones.
+See the [member guide](docs/member-onboarding.md), [changelog](CHANGELOG.md), and [release checklist](docs/release-checklist.md).
 
 ## Corporation workspace
 
@@ -22,7 +22,7 @@ The [workspace setup guide](workspace/README.md) covers local preview accounts, 
 
 ## Install on Windows
 
-Launch **EVE Mining Audit** from the Start menu after installing the Windows build. Use the navigation rail to switch tools. At narrower window sizes, hover over an icon for its tool name. **Home** groups the market and industry tools and opens the corporation order board.
+Launch **WINTERCORE** from the Start menu after installing the Windows build. Use the navigation rail to switch tools. At narrower window sizes, hover over an icon for its tool name. **Corporation** opens the paired order board and provides shortcuts to the browser workspace at the configured origin.
 
 ## Settings
 
