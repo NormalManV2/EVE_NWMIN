@@ -5,7 +5,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { board, cancellationDetails, createOrder, changeOrder, expenditureHistory, reportPartialDelivery } from "../src/orders.js";
-import { authenticate, browserLogin, workspaceMember } from "../src/auth.js";
+import { authenticate, beginLogin, browserLogin, workspaceMember } from "../src/auth.js";
 import { body as readBody } from "../src/http.js";
 import worker, { handle } from "../src/worker.js";
 import { assignProducer, availability, createPool, leaveProgram, program, saveProfile } from "../src/producers.js";
@@ -33,6 +33,21 @@ const member = { pilot: 2, corporation: 98791779, name: "Member", manager: false
 const builder = { ...member, pilot: 3, name: "Builder" };
 const request = { id: crypto.randomUUID(), item: "Retriever", quantity: 20, pickup: "Jita",
     destination: "HQ", notes: "", due: "2027-01-01T12:30:00.000Z" };
+
+test("EVE sign-in requests no scope until a member explicitly imports their skills", () => {
+    const env = { PUBLIC_ORIGIN: origin, EVE_CLIENT_ID: "fixture-client", EVE_CLIENT_SECRET: "fixture-secret",
+        WORKSPACE_ENV: "staging" };
+    for (const [revision, scope] of [[undefined, ""], [7, "esi-skills.read_skills.v1"]]) {
+        const login = beginLogin(env, revision);
+        assert.equal(login.status, 303);
+        const location = new URL(login.headers.get("Location"));
+        assert.equal(location.origin + location.pathname, "https://login.eveonline.com/v2/oauth/authorize");
+        assert.equal(location.searchParams.get("redirect_uri"), origin + "/auth/callback");
+        assert.deepEqual(location.searchParams.getAll("scope"), [scope]);
+        assert.equal(location.searchParams.get("state").startsWith("skills.7."), revision === 7);
+        assert.ok(!location.href.includes(env.EVE_CLIENT_SECRET));
+    }
+});
 
 function database(t, initialVersion = Infinity) {
     const sql = new DatabaseSync(":memory:");

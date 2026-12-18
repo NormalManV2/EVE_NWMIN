@@ -176,3 +176,7 @@ WC-14, WC-15 and WC-16 are verified locally. Protocol 2 bounds board pages and d
 ## Release engineering
 
 WC-18 is verified locally with the complete pinned SDE and recovery after partial and uncertain writes. WC-19 has a Windows packaging workflow and local MSI, metadata, extraction and runtime evidence. Hosted CI and the disposable Windows installation matrix remain open. The release stays held pending hosted staging acceptance and explicit publication approval. [Release engineering evidence](independent-audit-remediation.md#release-engineering-and-deployment-reliability)
+
+### OAuth compatibility correction
+
+Staging version 9 successfully completed an operator EVE sign-in after enabling `fetch_redirect_error`. The successor release configuration carries that flag on the existing Workers compatibility date and leaves skill authorization opt-in through Producers. The role and desktop acceptance matrix, hosted schema and SDE work, performance and recovery checks, Windows VM acceptance and publication approval remain open. [Hosted evidence](staging-acceptance.md#version-9-hosted-sign-in-and-successor-acceptance)

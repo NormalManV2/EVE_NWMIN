@@ -94,6 +94,12 @@ Secret registration creates staging Worker versions. Include those version chang
 
 Regional top-of-book refresh supports The Forge for published catalog items. Larger trades may execute at different prices. Stock counts are manually maintained. Record physically received outputs in Stock with an order reference before reserving downstream inputs. The Command Center has bounded report windows and the legacy board synchronizes retained order history. [Readiness findings and measured scope](production-readiness.md)
 
+## Worker compatibility and OAuth cutover
+
+Keep `fetch_redirect_error` in both Worker configurations at compatibility date `2026-06-01`. When preparing the ignored staging custom-domain configuration from the template, preserve that flag and verify it on the uploaded version before requesting a cutover. It is required for the EVE identity, reference-feed refresh and market-quote fetches to issue requests while rejecting redirects. The EVE JWKS client separately uses manual redirects and requires a successful HTTP response. [Cloudflare compatibility flag](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#reject-redirects-in-fetch)
+
+The release Worker requests no ESI scopes during ordinary sign-in. The explicit Producers skill-import flow requests only `esi-skills.read_skills.v1`. Keep temporary OAuth experiments and callback diagnostics out of release versions. Use the replacement staging registration and existing Custom Domain. Keep query-value redaction enabled if retaining custom staging logs, and keep callback request exports and invocation logging disabled during OAuth acceptance. Follow the [staging acceptance matrix](staging-acceptance.md#version-9-hosted-sign-in-and-successor-acceptance) only on an authorized, schema-compatible deployment.
+
 ## Resumable SDE imports
 
 Use `workspace/scripts/sde-deploy.js` for new plans. The legacy `import-sde.js` generates SQL with activation and cleanup for compatibility with existing fixtures. Use the resumable tool for isolated import and activation operations. It writes only inactive catalog rows during import and retains older snapshots for rollback.

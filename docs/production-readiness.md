@@ -1,6 +1,6 @@
 # WINTERCORE industrial MVP readiness review
 
-**Release held.** Nineteen audit findings have local verification through migration `0019`. WC-19 has a rebuilt MSI with validated metadata and a bundled-runtime test. Hosted Windows CI, the disposable Windows installation matrix, hosted staging, PERF-02, recovery and publication approval remain open. The baseline review below is historical. [Independent audit remediation](independent-audit-remediation.md)
+**Release held.** Nineteen audit findings have local verification through migration `0019`. WC-19 passed hosted Windows CI on the frozen revision. The verified CI MSI is ready for the disposable Windows installation matrix. Hosted staging, PERF-02, recovery and publication approval remain open. The baseline review below is historical. [Independent audit remediation](independent-audit-remediation.md)
 
 **CONDITIONALLY READY FOR STAGING.** Baseline `5de83c5`. No confirmed Critical defect remains open. The unresolved High item is measurement against the actual Cloudflare execution budget. Acceptance also requires isolated infrastructure, live EVE SSO, and a database recovery rehearsal. This review used local systems and simulated external failures.
 
@@ -89,4 +89,10 @@ The production release remains held for hosted staging OAuth and pairing, migrat
 
 ### Freeze and staging preflight
 
-The local candidate matched the 72-workspace and 36-Java baseline with zero failures or skips, on migration 0019 and SDE build 3844434. The exact revision is in the local freeze receipt. Hosted Windows CI and installation acceptance are outstanding. Cloudflare Free and the staging Worker’s D1 binding were verified read-only. Hosted staging remains at migration 0013 with 30,000 inactive pinned item types and no active catalog. A conflicting production-target route for the staging hostname blocks authenticated acceptance. Rotation of the exposed staging credential and a new quota check are required before subsequent approved operations. [Staging evidence and recovery sequence](staging-acceptance.md#release-candidate-preflight-2026-12-17)
+The local candidate matched the 72-workspace and 36-Java baseline with zero failures or skips, on migration 0019 and SDE build 3844434. Hosted Windows run 50183016032 passed all 36 Java tests and produced the independently verified MSI from the exact frozen SHA. The disposable VM handoff contains both installers and checksums, a synthetic mining database, preferences and instructions. Installation acceptance is outstanding.
+
+The exact conflicting route was removed and anonymous traffic was attributed to both intended Workers without changing their Custom Domains or D1 bindings. Hosted staging remains at migration 0013 with 30,000 inactive pinned types. The post-reset rolling D1 counters still exceeded the first-range write prerequisite. Manual rotation and replacement of the exposed staging OAuth credential remain pending. [Isolation and containment evidence](staging-acceptance.md#staging-isolation-and-containment-checkpoint)
+
+### OAuth compatibility resolution
+
+The replacement staging OAuth registration is active, and one operator sign-in succeeded on staging version 9 after enabling `fetch_redirect_error`. A read-only aggregate session check corroborated that result. The successor source carries the flag and requests no scopes for ordinary sign-in. Hosted OPS-02 remains open for role, financial authorization, expiration and logout, desktop pairing, optional skill import, and the candidate on its migration 0019 schema. The readiness decision still requires SDE completion and activation, hosted industrial acceptance, PERF-02, recovery rehearsal, Windows acceptance and explicit publication approval. [Hosted evidence and role matrix](staging-acceptance.md#version-9-hosted-sign-in-and-successor-acceptance)
