@@ -8,4 +8,6 @@ export const jobTypes = {
     Hauling: { fields: ["Cargo volume (m³)"], start: "Mark cargo ready" }
 };
 export const costFields = ["Materials", "Installation", "Hauling", "Other costs", "Sales fees", "Sale proceeds"];
+export const orderKinds = { manufacturing: "Manufacturing", reaction: "Reaction", procurement: "Procurement", mining: "Mining",
+    refining: "Refining", planetary: "PI", hauling: "Hauling" };
 

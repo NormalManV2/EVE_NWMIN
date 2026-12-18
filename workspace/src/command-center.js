@@ -6,9 +6,13 @@ import { Problem } from "./http.js";
 import { inventorySummary, materialDemand, projectReadiness } from "./command-resources.js";
 import { agenda, activity } from "./command-timeline.js";
 import { attention } from "./command-attention.js";
+import { awaitingPrerequisiteCustody, industrialReady, isIndustrial, productionUnassigned } from "./industrial-eligibility.js";
 
 const activeOrder = "status NOT IN ('COMPLETE','CANCELLED')";
 const inProduction = "category IN ('manufacturing','reaction')";
+const blockedOrder = `(blocked OR ${awaitingPrerequisiteCustody("command_orders")} OR (${productionUnassigned("command_orders")} AND ${isIndustrial("command_orders")}
+    AND NOT ${industrialReady("command_orders")}))`;
+const readyOrder = `(status IN ('APPROVED','READY') AND NOT ${blockedOrder})`;
 const reportingProjects = "status IN ('pending_approval','approved','active','on_hold')";
 const pageSize = 15;
 const asItems = result => result.results;
@@ -39,23 +43,29 @@ export async function capacity(db, member, now) {
 }
 
 async function eligibleWork(db, member, now) {
-    const { results } = await db.prepare(`WITH own AS (SELECT max(0,slots-jobs) AS free FROM producer_load
-            WHERE corporation=? AND pilot=? AND untilUtc>?), candidates AS (
+    const { results } = await db.prepare(`WITH viewer AS (SELECT ? AS corporation,? AS pilot,? AS now),
+        own AS (SELECT slots,untilUtc,jobs FROM producer_load JOIN viewer USING(corporation,pilot)), candidates AS (
             SELECT id,item,quantity,status,due,category,department,project_id AS projectId,task_id AS taskId,
                 assignee=? OR EXISTS (SELECT 1 FROM json_each(batches) b WHERE b.value->>'pilot'=? AND b.value->>'done'=0)
                 OR (status='APPROVED' AND category IN ('planetary','hauling') AND requester=?)
                 OR (status='DELIVERED' AND (category<>'planetary' AND requester=? OR category='planetary' AND EXISTS (
                     SELECT 1 FROM orders o WHERE o.corporation=command_orders.corporation AND o.id=command_orders.id
                     AND o.plan->'fields'->>'Receiving pilot'=? COLLATE NOCASE))) AS mine,
-                NOT blocked AND (status='APPROVED' AND category NOT IN ('planetary','hauling') AND coalesce(pool,'')=''
-                    OR status='READY' AND (category NOT IN ('planetary','hauling') OR coalesce(pool,'')=''
-                    OR EXISTS (SELECT 1 FROM eligible_producers e WHERE e.corporation=? AND e.pilot=? AND e.pool=command_orders.pool
-                        AND (SELECT free FROM own)>0))) AS claimable
+                NOT blocked AND NOT ${awaitingPrerequisiteCustody("command_orders")} AND (status='APPROVED' AND CASE WHEN ${isIndustrial("command_orders")}
+                        THEN ${industrialReady("command_orders", "(SELECT pilot FROM viewer)")}
+                        ELSE category NOT IN ('planetary','hauling') AND coalesce(pool,'')=''
+                            AND NOT EXISTS (SELECT 1 FROM own WHERE slots IS NOT NULL AND
+                                (untilUtc IS NULL OR untilUtc<=(SELECT now FROM viewer) OR jobs>=slots)) END
+                    OR status='READY' AND NOT EXISTS (SELECT 1 FROM own WHERE slots IS NOT NULL AND
+                        (untilUtc IS NULL OR untilUtc<=(SELECT now FROM viewer) OR jobs>=slots))
+                    AND (category NOT IN ('planetary','hauling') OR coalesce(pool,'')=''
+                        OR EXISTS (SELECT 1 FROM eligible_producers e JOIN viewer USING(corporation,pilot)
+                            WHERE e.pool=command_orders.pool))) AS claimable
             FROM command_orders WHERE corporation=? AND ${activeOrder})
         SELECT id,item,quantity,status,due,category,department,projectId,taskId,mine,claimable FROM candidates
         WHERE mine OR claimable ORDER BY mine DESC,due,id LIMIT 31`)
         .bind(member.corporation, member.pilot, now, member.pilot, member.pilot, member.pilot, member.pilot, member.name,
-            member.corporation, member.pilot, member.corporation).all();
+            member.corporation).all();
     return { items: results.slice(0, 30), truncated: results.length > 30 };
 }
 
@@ -65,9 +75,12 @@ async function departmentSummary(db, member, now) {
         db.prepare(`SELECT department,category,count(*) FILTER (WHERE ${activeOrder}) AS active,
             count(*) FILTER (WHERE ${activeOrder} AND assigned) AS assigned,
             count(*) FILTER (WHERE ${activeOrder} AND NOT assigned) AS unassigned,
-            count(*) FILTER (WHERE status IN ('APPROVED','READY') AND NOT blocked) AS ready,
-            count(*) FILTER (WHERE ${activeOrder} AND blocked) AS blocked,
-            count(*) FILTER (WHERE status='COMPLETE') AS completed,
+            count(*) FILTER (WHERE ${readyOrder}) AS ready,
+            count(*) FILTER (WHERE ${activeOrder} AND ${blockedOrder}) AS blocked,
+            count(*) FILTER (WHERE status='COMPLETE' AND EXISTS (SELECT 1 FROM order_fulfillment f
+                WHERE f.corporation=command_orders.corporation AND f.id=command_orders.id AND f.fulfilled_order)) AS completed,
+            count(*) FILTER (WHERE status='COMPLETE' AND NOT EXISTS (SELECT 1 FROM order_fulfillment f
+                WHERE f.corporation=command_orders.corporation AND f.id=command_orders.id AND f.fulfilled_order)) AS awaitingReceipt,
             min(due) FILTER (WHERE ${activeOrder} AND due>=?) AS nextDue
             FROM command_orders WHERE corporation=? GROUP BY department,category`).bind(now, corp).all(),
         db.prepare(`SELECT department,kind AS category,count(*) AS pending,
@@ -79,10 +92,11 @@ async function departmentSummary(db, member, now) {
     const available = new Set(people.results.map(row => row.pilot));
     const summaries = new Map(config.map(dept => [dept.id, { id: dept.id, name: dept.name, categories: dept.categories,
         availablePersonnel: dept.members.length ? dept.members.filter(pilot => available.has(pilot)).length : null,
-        active: 0, assigned: 0, unassigned: 0, ready: 0, blocked: 0, completed: 0, pending: 0, blockedProposals: 0, nextDue: null }]));
+        active: 0, assigned: 0, unassigned: 0, ready: 0, blocked: 0, completed: 0, awaitingReceipt: 0,
+        pending: 0, blockedProposals: 0, nextDue: null }]));
     for (const row of [...orders.results, ...proposals.results]) {
         const department = summaries.get(row.department) ?? summaries.get(routeDepartment(config, null, row.category).id);
-        for (const key of ["active", "assigned", "unassigned", "ready", "blocked", "completed", "pending", "blockedProposals"]) {
+        for (const key of ["active", "assigned", "unassigned", "ready", "blocked", "completed", "awaitingReceipt", "pending", "blockedProposals"]) {
             department[key] += row[key] ?? 0;
         }
         if (row.nextDue && (department.nextDue === null || row.nextDue < department.nextDue)) department.nextDue = row.nextDue;
@@ -97,8 +111,8 @@ export async function overview(db, member, now) {
             count(*) FILTER (WHERE status='pending_approval') AS pendingApproval,count(*) FILTER (WHERE status='on_hold') AS onHold
             FROM corporate_projects WHERE corporation=?`).bind(corp),
         db.prepare(`SELECT count(*) FILTER (WHERE ${activeOrder}) AS active,count(*) FILTER (WHERE status='REQUESTED') AS pendingApproval,
-            count(*) FILTER (WHERE status IN ('APPROVED','READY') AND NOT blocked) AS ready,
-            count(*) FILTER (WHERE ${activeOrder} AND blocked) AS blocked,
+            count(*) FILTER (WHERE ${readyOrder}) AS ready,
+            count(*) FILTER (WHERE ${activeOrder} AND ${blockedOrder}) AS blocked,
             count(*) FILTER (WHERE ${activeOrder} AND due<?) AS overdue FROM command_orders WHERE corporation=?`).bind(now, corp),
         db.prepare("SELECT count(*) AS pending,count(*) FILTER (WHERE status='ready_for_review' AND NOT waiting) AS review FROM command_proposals WHERE corporation=?").bind(corp),
         db.prepare("SELECT count(*) AS registered FROM corporate_blueprints WHERE corporation=? AND archived_at IS NULL").bind(corp),
@@ -132,23 +146,25 @@ export async function financialSummary(db, member, now) {
         ORDER BY updated_at DESC,id LIMIT 41`).bind(member.corporation).all();
     const selected = response.results.slice(0, 40).map(unpackProject);
     const reports = await commandProjectReports(db, member, selected, now);
-    const keys = ["approvedBudget", "actualRecorded", "remainingBudget", "estimatedOutstanding", "budgetVariance", "plannedProfit"];
+    const keys = ["approvedBudget", "actualRecorded", "remainingBudget", "approvedUnconverted", "openConverted",
+        "uncommittedForecast", "estimatedOutstanding", "budgetVariance", "plannedProfit"];
     const totals = Object.fromEntries(keys.map(key => {
         const amounts = reports.map(row => row.financial[key]).filter(value => value !== null);
         return [key, { amount: amounts.length ? formatDecimal(amounts.reduce((sum, value) => sum + recordedISK(value), 0n)) : null,
             known: amounts.length, total: reports.length }];
     }));
-    const atRisk = reports.filter(row => row.financial.budgetVariance !== null && recordedISK(row.financial.budgetVariance) > 0n ||
+    const atRisk = reports.filter(row => row.financial.overBudget ||
         row.financial.remainingBudget !== null && recordedISK(row.financial.remainingBudget) < 0n);
     return { totals, missingActual: reports.reduce((sum, row) => sum + row.financial.missingActual, 0),
-        atRisk: atRisk.map(({ id, name, financial }) => ({ id, name, variance: financial.budgetVariance, remaining: financial.remainingBudget })),
+        atRisk: atRisk.map(({ id, name, financial }) => ({ id, name, variance: financial.budgetVariance,
+            remaining: financial.remainingBudget, knownExposure: financial.knownExposure })),
         truncated: response.results.length > 40, verifiedWallet: null };
 }
 
 async function financeView(db, member, now) {
     managerOnly(member);
     const [summary, legacy] = await Promise.all([financialSummary(db, member, now),
-        db.prepare(`SELECT o.actual FROM orders o WHERE o.corporation=? AND o.status='COMPLETE' AND o.actual IS NOT NULL
+        db.prepare(`SELECT o.actual FROM orders o WHERE o.corporation=? AND o.actual IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM project_tasks t WHERE t.corporation=o.corporation AND t.order_id=o.id)
             ORDER BY json_extract(o.history,'$[#-1].at') DESC,o.id DESC LIMIT 501`).bind(member.corporation).all()]);
     const recorded = legacy.results.slice(0, 500);
@@ -163,9 +179,9 @@ export async function productionSummary(db, member, now) {
             count(*) FILTER (WHERE status NOT IN ('COMPLETE','completed','CANCELLED','cancelled') AND NOT committed_blueprint) AS uncommittedBlueprints,
             count(*) FILTER (WHERE status NOT IN ('COMPLETE','completed','CANCELLED','cancelled') AND NOT operational_facility) AS facilityGaps
             FROM command_jobs WHERE corporation=? GROUP BY activity`).bind(corp),
-        db.prepare(`SELECT category,count(*) FILTER (WHERE status='APPROVED' AND NOT blocked) AS ready,
+        db.prepare(`SELECT category,count(*) FILTER (WHERE status='APPROVED' AND NOT ${blockedOrder}) AS ready,
             count(*) FILTER (WHERE ${activeOrder} AND assigned) AS assigned,
-            count(*) FILTER (WHERE ${activeOrder} AND blocked) AS blocked
+            count(*) FILTER (WHERE ${activeOrder} AND ${blockedOrder}) AS blocked
             FROM command_orders WHERE corporation=? AND ${inProduction} GROUP BY category`).bind(corp),
         db.prepare(`SELECT id,profile->>'name' AS name,profile->>'operational' AS operational,profile->>'security' AS security
             FROM production_facilities WHERE corporation=? ORDER BY name,id LIMIT 101`).bind(corp),

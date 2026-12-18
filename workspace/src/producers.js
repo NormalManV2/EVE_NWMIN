@@ -1,4 +1,5 @@
 import { Problem } from "./http.js";
+import { awaitingPrerequisiteCustody, industrialOrderEligibility, industrialReady, isIndustrial, requireIndustrialEligibility } from "./industrial-eligibility.js";
 
 function levels(input) {
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new Problem(400, "Enter skill levels.");
@@ -70,7 +71,8 @@ export async function program(db, member) {
             FROM producer_load p WHERE p.corporation=?` + ownOnly + " ORDER BY jobs,p.name").bind(...visible).all(),
         db.prepare("SELECT name,requirements FROM production_pools WHERE corporation=? ORDER BY name").bind(corp).all(),
         db.prepare("SELECT pilot,pool FROM eligible_producers p WHERE corporation=?" + ownOnly).bind(...visible).all(),
-        member.manager ? db.prepare(`SELECT id,item,quantity,revision,due,status,plan,batches FROM orders WHERE corporation=? AND
+        member.manager ? db.prepare(`SELECT id,item,quantity,revision,due,status,plan,batches,${isIndustrial("orders")} AS industrial
+            FROM orders WHERE corporation=? AND
             ((coalesce(plan->>'kind','Manufacturing') NOT IN ('PI','Hauling') AND status IN ('APPROVED','BATCHES')) OR
             (plan->>'kind' IN ('PI','Hauling') AND status='READY')) ORDER BY due,id`)
             .bind(corp).all() : { results: [] }
@@ -85,17 +87,19 @@ export async function assignProducer(db, manager, input, checkMembership) {
     if (!Number.isSafeInteger(input.pilot) || typeof input.pool !== "string" || typeof input.order !== "string" ||
         !Number.isSafeInteger(input.revision)) throw new Problem(400, "Choose a pool, producer and approved order.");
     const key = [manager.corporation, input.pool, input.pilot];
-    const eligible = await db.prepare("SELECT name FROM eligible_producers WHERE corporation=? AND pool=? AND pilot=?")
-        .bind(...key).first();
-    if (!eligible) throw new Problem(409, "This pilot is no longer eligible for that pool.");
+    const order = await db.prepare("SELECT * FROM orders WHERE corporation=? AND id=? AND revision=?")
+        .bind(manager.corporation, input.order, input.revision).first();
+    if (!order) throw new Problem(409, "Refresh the order before assigning work.");
     if (checkMembership && await checkMembership(input.pilot) !== manager.corporation) {
         throw new Problem(409, "This producer is no longer in the corporation.");
     }
+    const decision = await industrialOrderEligibility(db, manager.corporation, order.id, input.pilot);
+    requireIndustrialEligibility(decision);
+    const eligible = await db.prepare("SELECT name FROM eligible_producers WHERE corporation=? AND pool=? AND pilot=?")
+        .bind(...key).first();
+    if (!eligible) throw new Problem(409, "This pilot is no longer eligible for that pool.");
     const activity = { pilot: manager.pilot, name: manager.name, at: new Date().toISOString(),
         label: "Assigned production to " + eligible.name + " (" + input.pool + ")" };
-    const order=await db.prepare("SELECT * FROM orders WHERE corporation=? AND id=? AND revision=?")
-        .bind(manager.corporation,input.order,input.revision).first();
-    if (!order) throw new Problem(409,"Refresh the order before assigning work.");
     const plan=JSON.parse(order.plan);
     const shipping=["PI","Hauling"].includes(plan.kind);
     const batches=JSON.parse(order.batches);
@@ -111,10 +115,13 @@ export async function assignProducer(db, manager, input, checkMembership) {
     activity.label=(shipping?"Assigned haul":split?"Assigned batch of "+quantity:"Assigned production")+" to "+eligible.name+" ("+input.pool+")";
     const row = await db.prepare(`UPDATE orders SET assignee=?,assignedTo=?,status=?,batches=?,revision=revision+1,
         history=json_insert(history,'$[#]',json(?)) WHERE corporation=? AND id=? AND revision=?
+        AND (? OR NOT ${awaitingPrerequisiteCustody("orders")})
+        AND (NOT ${isIndustrial("orders")} OR ${industrialReady("orders", "?")})
         AND EXISTS(SELECT 1 FROM eligible_producers e JOIN producer_load p USING(corporation,pilot)
             WHERE e.corporation=? AND e.pool=? AND e.pilot=? AND (p.slots IS NULL OR (p.untilUtc>? AND p.jobs<p.slots))) RETURNING id`)
         .bind(split?null:input.pilot,split?null:eligible.name,shipping?"TRANSIT":split?"BATCHES":"PRODUCTION",JSON.stringify(batches),
-            JSON.stringify(activity), manager.corporation, input.order, input.revision, ...key,new Date().toISOString()).first();
+            JSON.stringify(activity), manager.corporation, input.order, input.revision, Number(shipping), input.pilot, ...key,new Date().toISOString()).first();
+    if (!row && decision.strict) requireIndustrialEligibility(await industrialOrderEligibility(db, manager.corporation, order.id, input.pilot));
     if (!row) throw new Problem(409, "The order or pool changed. Refresh and select again.");
     return row;
 }

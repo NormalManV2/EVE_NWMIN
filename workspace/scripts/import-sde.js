@@ -9,7 +9,7 @@ const nonNegativeInteger = value => Number.isSafeInteger(value) && value >= 0;
 const literal = value => "'" + value.replaceAll("'", "''") + "'";
 const readLines = path => createInterface({ input: createReadStream(path, { encoding: "utf8" }), crlfDelay: Infinity });
 
-export async function catalogSql(lines, build, blueprintImport) {
+export async function catalogData(lines, build, blueprintImport) {
     if (!nonNegativeInteger(build) || build === 0) throw new Error("Enter a positive SDE build number.");
     const release = blueprintImport?.release;
     if (blueprintImport && !/^\d{8}T\d{6}Z$/.test(release ?? "")) throw new Error("Enter the pinned SDE release ID.");
@@ -42,7 +42,16 @@ export async function catalogSql(lines, build, blueprintImport) {
     const blueprints = blueprintImport ? await readBlueprints(blueprintImport.lines) : [];
     const hash = createHash("sha256").update(JSON.stringify(rows));
     if (blueprintImport) hash.update(JSON.stringify(blueprints));
-    const snapshot = literal(`${release ? release + ":" : ""}${build}-${hash.digest("hex")}`);
+    return {
+        rows, blueprints,
+        snapshot: `${release ? release + ":" : ""}${build}-${hash.digest("hex")}`
+    };
+}
+
+export async function catalogSql(lines, build, blueprintImport) {
+    const { rows, blueprints, snapshot: identity } = await catalogData(lines, build, blueprintImport);
+    const release = blueprintImport?.release;
+    const snapshot = literal(identity);
     const statements = [];
     // Keep each INSERT under D1's 100 KB statement limit, including escaped UTF-8 names.
     for (let i = 0; i < rows.length; i += 40) {

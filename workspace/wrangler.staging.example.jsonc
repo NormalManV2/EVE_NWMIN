@@ -3,6 +3,7 @@
   "name": "evenwmin-workspace-staging",
   "main": "src/worker.js",
   "compatibility_date": "2026-06-01",
+  "compatibility_flags": ["fetch_redirect_error"],
   "workers_dev": true,
   "vars": {
     "WORKSPACE_ENV": "staging",

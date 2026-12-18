@@ -144,3 +144,39 @@ Next milestone is controlled staging deployment and operational acceptance testi
 **Not ready for production release.** The reviewed GitHub merge `9f24009` passed CI and has the same source tree as local `61c7ecd`. Local verification passed 42 workspace tests, 27 Java tests with loopback pairing and both Wrangler dry runs. Read-only Cloudflare inspection identified the active production version and found no staging Worker or D1 database in the target account. The pinned SDE source files and generated SQL are hashed for the staging import.
 
 The approved staging D1 database was created. Staging Worker version `ced5f603-85cd-4b5a-94c8-4b78db5f97f2` was deployed and attached to `workspace-nwmin.normalplugins.com`. Public DNS and the HTTPS homepage were verified. Hosted identity, pairing, settlement, performance and recovery gates remain blocked. Staging migrations, SDE import and OAuth setup are pending. No production deployment or push was performed. [Staging acceptance and approval proposal](staging-acceptance.md)
+
+## Independent audit checkpoint 2
+
+Migration `0015` puts approved industrial dispatch behind current plan, project, prerequisite, facility, stock, blueprint and producer checks. The Worker checks membership before starting or assigning industrial production, and the database enforces capacity alongside the order mutation. Project, proposal, allocation, department and Command Center views distinguish job-specific holds and available producers from aggregate capacity. Production scheduling uses the same freshness and qualification rules for its forecast. Recorded work can still proceed through finishing and settlement after a qualification changes.
+
+The workspace passed 49 regression tests, Java passed 27 including loopback pairing, and fresh and upgrade migrations and both Worker dry runs passed locally. Private browser verification covered the stale assignment blocker, job blueprint hold and department readiness. The release remains held pending the remaining audit groups and hosted acceptance. [Independent audit remediation](independent-audit-remediation.md#checkpoint-2-local-evidence)
+
+## Independent audit Group B — financial integrity
+
+Saved financial data follows corporation, project and order relationships. Corporation managers retain portfolio financial access. Project managers see their project's financial information, and requesters and assigned members see the costs of their work. Other members retain operational views and their own production calculations. The desktop board keeps its existing response shape.
+
+Migration `0016` adds immutable order expenditure history and preserves existing actual costs. Managers can record costs incurred on started, partially fulfilled or cancelled orders and correct recorded totals with a reason. Expenditure recording has no inventory side effects. Project budgets now include approved proposals immediately, carry their commitment into the resulting order, and preserve recorded expenditure when the remaining commitment is cancelled. Reports show incomplete estimates and reasoned budget overrides.
+
+The local run passed 54 workspace tests and 27 Java tests, including desktop pairing. Fresh and upgrade migrations and both Worker dry runs passed. Allocation recovery and exact stock-line selection are next. Integrated custody acceptance, hosted verification and installer acceptance remain release gates. [Independent audit remediation](independent-audit-remediation.md#group-b-local-evidence)
+
+## Independent audit Group C — allocation scalability
+
+The Allocations tab separates active controls, historical event pages and grouped consumption totals. Reservation recovery and task settlement look up individual records without loading the project history. Proposal conversion uses bounded exact selection or manager-supplied whole lines from the approved revision. The Worker distinguishes insufficient compatible commitments, unmatched whole lines and search limits. Migration `0017` adds query indexes and lets multiple transferred lines retain their identities under the existing aggregate order guard.
+
+All 57 workspace tests and 27 Java tests passed locally, including desktop pairing, large-history recovery, exact conversion and cancellation reconciliation. Fresh and upgrade migrations, both dry runs, and isolated browser allocation and conversion checks passed. Group D is focused on category compatibility and fulfillment reporting. Combine it with integrated production custody acceptance if the gaps require verification only. [Independent audit remediation](independent-audit-remediation.md#group-c-allocation-and-selection-evidence)
+
+### Group D industrial custody checkpoint
+
+Migration 0018 adds authorized output receipts linked to the existing corporate Stock history. Order closure settles production inputs through the earlier guards. Accepted receipts credit eligible output, while hauling confirms destination custody and refining with unmodeled yields uses explicit prior adjustment evidence. The local pinned-SDE acceptance exercised two Rifter receipts and a downstream Wolf build with an exclusive reservation, independent expenditure, and gated project closure. Private Opera exercised partial and complete receiving, reversal, member read-only access and a custody alert. The follow-up browser pass linked and converted all seven categories, reconciled a prior adjustment without increasing stock, and verified the downstream Wolf reservation and completion gate. WC-11, WC-12 and WC-20 are verified locally. Hosted acceptance remains open. Production release remains held. [Group D custody evidence](independent-audit-remediation.md#group-d-custody-checkpoint)
+
+### Application scalability and desktop reliability checkpoint
+
+WC-14, WC-15 and WC-16 are verified locally. Protocol 2 bounds board pages and deltas, rechecks order authorization on detail reads and retains compatibility for previously paired desktop clients. The 5,500-order benchmark reduced a single-order update from 41.69 MB to 537 bytes. Desktop workspace, ESI, sign-in and item-catalog reads now have response limits. Local acceptance passed 66 workspace tests and 36 Java 21 tests including pairing, migration 0019 fresh and populated upgrade checks, both Worker dry runs, and browser outage recovery. [Scalability and reliability evidence](independent-audit-remediation.md#application-scalability-and-desktop-reliability)
+
+## Release engineering
+
+WC-18 is verified locally with the complete pinned SDE and recovery after partial and uncertain writes. WC-19 has a Windows packaging workflow and local MSI, metadata, extraction and runtime evidence. Hosted CI and the disposable Windows installation matrix remain open. The release stays held pending hosted staging acceptance and explicit publication approval. [Release engineering evidence](independent-audit-remediation.md#release-engineering-and-deployment-reliability)
+
+### OAuth compatibility correction
+
+Staging version 9 successfully completed an operator EVE sign-in after enabling `fetch_redirect_error`. The successor release configuration carries that flag on the existing Workers compatibility date and leaves skill authorization opt-in through Producers. The role and desktop acceptance matrix, hosted schema and SDE work, performance and recovery checks, Windows VM acceptance and publication approval remain open. [Hosted evidence](staging-acceptance.md#version-9-hosted-sign-in-and-successor-acceptance)

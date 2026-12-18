@@ -2,9 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync, readdirSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
-import { board, createOrder, changeOrder } from "../src/orders.js";
-import { authenticate, browserLogin, workspaceMember } from "../src/auth.js";
+import { board, cancellationDetails, createOrder, changeOrder, expenditureHistory, reportPartialDelivery } from "../src/orders.js";
+import { authenticate, beginLogin, browserLogin, workspaceMember } from "../src/auth.js";
 import { body as readBody } from "../src/http.js";
 import worker, { handle } from "../src/worker.js";
 import { assignProducer, availability, createPool, leaveProgram, program, saveProfile } from "../src/producers.js";
@@ -20,6 +21,11 @@ import { industryReference, refreshReference } from "../src/industry-cache.js";
 import { refreshMarketQuote } from "../src/industry-market.js";
 import { createProject, readPlan, transitionProject } from "../src/projects.js";
 import { findProject } from "../src/project-store.js";
+import { orderKinds } from "../public/job-types.js";
+import { dispatchEligibility, industrialOrderEligibility } from "../src/industrial-eligibility.js";
+import { workload } from "../src/coordination-departments.js";
+import { transferSelection } from "../src/material-transfers.js";
+import { receiptDetails, recordReceipt } from "../src/order-receipts.js";
 
 const origin = "https://workspace.example";
 const manager = { pilot: 1, corporation: 98791779, name: "Manager", manager: true };
@@ -27,6 +33,21 @@ const member = { pilot: 2, corporation: 98791779, name: "Member", manager: false
 const builder = { ...member, pilot: 3, name: "Builder" };
 const request = { id: crypto.randomUUID(), item: "Retriever", quantity: 20, pickup: "Jita",
     destination: "HQ", notes: "", due: "2027-01-01T12:30:00.000Z" };
+
+test("EVE sign-in requests no scope until a member explicitly imports their skills", () => {
+    const env = { PUBLIC_ORIGIN: origin, EVE_CLIENT_ID: "fixture-client", EVE_CLIENT_SECRET: "fixture-secret",
+        WORKSPACE_ENV: "staging" };
+    for (const [revision, scope] of [[undefined, ""], [7, "esi-skills.read_skills.v1"]]) {
+        const login = beginLogin(env, revision);
+        assert.equal(login.status, 303);
+        const location = new URL(login.headers.get("Location"));
+        assert.equal(location.origin + location.pathname, "https://login.eveonline.com/v2/oauth/authorize");
+        assert.equal(location.searchParams.get("redirect_uri"), origin + "/auth/callback");
+        assert.deepEqual(location.searchParams.getAll("scope"), [scope]);
+        assert.equal(location.searchParams.get("state").startsWith("skills.7."), revision === 7);
+        assert.ok(!location.href.includes(env.EVE_CLIENT_SECRET));
+    }
+});
 
 function database(t, initialVersion = Infinity) {
     const sql = new DatabaseSync(":memory:");
@@ -36,11 +57,18 @@ function database(t, initialVersion = Infinity) {
     let applied = 0;
     function migrate(version = Infinity) {
         while (applied < files.length && Number(files[applied].slice(0, 4)) <= version) {
+            if (files[applied].startsWith("0018")) sql.exec("DROP VIEW IF EXISTS temp.order_fulfillment");
             sql.exec(readFileSync(new URL(files[applied], migrations), "utf8"));
             applied++;
         }
     }
     migrate(initialVersion);
+    if (initialVersion < 18) {
+        // Older fixture setup uses current APIs against the pre-custody schema.
+        sql.exec(`CREATE TEMP VIEW order_fulfillment AS SELECT corporation,id,status,0 AS produced,0 AS assigned,
+            0 AS awaiting_pickup,0 AS in_transit,0 AS delivered,0 AS received,0 AS accepted,0 AS disputed,
+            CASE WHEN status='COMPLETE' THEN quantity ELSE 0 END AS fulfilled,status='COMPLETE' AS fulfilled_order FROM orders`);
+    }
     return {
         migrate,
         exec: script => sql.exec(script),
@@ -249,11 +277,87 @@ const planRecipes = [
     planRecipe(206, "manufacturing", [[101, 1]], [[101, 1]])
 ];
 
-async function productionFixture(t) {
-    const db = database(t);
+async function productionFixture(t, version) {
+    const db = database(t, version);
     db.exec((await catalogSql(planTypes, 103, { release: "20261214T010000Z", lines: planRecipes.map(row => JSON.stringify(row)) })).sql);
     return db;
 }
+
+async function rifterFixture(t, includeWolf = false, importedSnapshotPath) {
+    const db = database(t);
+    if (importedSnapshotPath) {
+        const source = pathToFileURL(importedSnapshotPath);
+        source.searchParams.set("mode", "ro");
+        db.prepare("ATTACH DATABASE ? AS pinned").bind(source.href).run();
+        try {
+            const active = db.prepare("SELECT build, release, snapshot FROM pinned.sde_catalog WHERE id = 1").bind().first();
+            assert.deepEqual({ ...active }, {
+                build: 3844434,
+                release: "20261215T110706Z",
+                snapshot: "20261215T110706Z:3844434-14c7a188a54b2dda5c044dea46debf7b58f9440991755cc17efd086ec33e58be"
+            });
+            db.exec("INSERT INTO sde_catalog SELECT * FROM pinned.sde_catalog");
+            for (const table of ["sde_types", "sde_blueprints", "sde_blueprint_activities", "sde_blueprint_entries"]) {
+                db.prepare(`INSERT INTO ${table} SELECT * FROM pinned.${table} WHERE snapshot = ?`).bind(active.snapshot).run();
+            }
+        } finally {
+            db.exec("DETACH DATABASE pinned");
+        }
+        return db;
+    }
+    // Manufacturing rows from CCP SDE 20261215T110706Z, build 3844434. Only the used activity is loaded.
+    const types = [[34, "Tritanium", 18], [35, "Pyerite", 18], [36, "Mexallon", 18], [37, "Isogen", 18],
+        [587, "Rifter", 25], [691, "Rifter Blueprint", 105], [3380, "Industry", 268]];
+    const blueprint = { blueprintTypeID: 691, maxProductionLimit: 30, activities: { manufacturing: {
+        time: 6000, materials: recipeAmounts([[34, 32000], [35, 6000], [36, 2500], [37, 500]]),
+        products: recipeAmounts([[587, 1]]), skills: [{ typeID: 3380, level: 1 }]
+    } } };
+    const blueprints = [blueprint];
+    if (includeWolf) {
+        types.push([11371, "Wolf", 324], [11372, "Wolf Blueprint", 105], [11548, "Nuclear Reactor Unit", 334],
+            [11530, "Plasma Thruster", 334], [11542, "Fernite Carbide Composite Armor Plate", 334],
+            [11536, "Ladar Sensor Cluster", 334], [11538, "Nanomechanical Microprocessor", 334],
+            [11555, "Deflection Shield Emitter", 334], [3828, "Construction Blocks", 1034],
+            [11478, "R.A.M.- Starship Tech", 332], [11399, "Morphite", 18], [11551, "Electrolytic Capacitor Unit", 334],
+            [3395, "Advanced Small Ship Construction", 268], [11445, "Minmatar Starship Engineering", 270],
+            [11452, "Mechanical Engineering", 270]);
+        blueprints.push({ blueprintTypeID: 11372, maxProductionLimit: 1, activities: { manufacturing: {
+            time: 120000,
+            materials: recipeAmounts([[11548, 8], [11530, 23], [587, 1], [11542, 900], [11536, 30], [11538, 135],
+                [11555, 30], [3828, 38], [11478, 6], [11399, 45], [11551, 90]]),
+            products: recipeAmounts([[11371, 1]]),
+            skills: [[3380, 5], [3395, 1], [11445, 1], [11452, 1]].map(([typeID, level]) => ({ typeID, level }))
+        } } });
+    }
+    const typesJson = types.map(([typeID, en, groupID]) => JSON.stringify({ typeID, name: { en }, groupID, published: true }));
+    db.exec((await catalogSql(typesJson, 3844434, { release: "20261215T110706Z", lines: blueprints.map(row => JSON.stringify(row)) })).sql);
+    return db;
+}
+
+test("official Rifter task scope survives administrative edits and legacy scope drift blocks production proposals", async t => {
+    const db = await rifterFixture(t);
+    const admin = await projectApi(db, manager, true);
+    const context = await approvedAllocProject(admin, { name: "Rifter scope", plan: { typeId: 587, quantity: 2, advanced: {} } },
+        async post => {
+            await post("/tasks/import", {});
+            const { results: [row] } = db.prepare("SELECT id,details FROM project_tasks").bind().all();
+            const original = JSON.parse(row.details);
+            for (const change of [{ quantity: 3 }, { typeId: 34 }, { category: "mining" }, { dependencies: [] },
+                { sourceJob: null }, { planRevision: 2 }, { outputs: [] }, { runs: 1 }, { blueprintTypeId: 1 },
+                { materials: [] }, { durationSeconds: 1 }, { facilityId: null }, { modifiers: {} }]) {
+                await post(`/tasks/${row.id}`, change, 409);
+            }
+            await post(`/tasks/${row.id}`, { title: "Stage Rifter build", department: "Assembly", priority: "high" });
+            const edited = JSON.parse(db.prepare("SELECT details FROM project_tasks WHERE id=?").bind(row.id).first().details);
+            assert.deepEqual(edited, { ...original, title: "Stage Rifter build", department: "Assembly", priority: "high" });
+            db.prepare("UPDATE project_tasks SET details=json_set(details,'$.quantity',3) WHERE id=?").bind(row.id).run();
+        });
+    await context.post("/proposals", { operation: "generate", planRevision: 1 });
+    const proposal = (await responseJson(admin(context.path + "/proposals"))).items.find(row => row.facts.jobId);
+    assert.equal(proposal.readiness, "blocked");
+    assert.ok(proposal.blockers.some(row => row.code === "imported_scope"));
+    await context.post(`/proposals/${proposal.id}`, { operation: "approve", proposalRevision: proposal.revision }, 409);
+});
 
 test("planner aggregates shared demand, co-products, stock, whole runs, ME batches and reaction requirements", async t => {
     const db = await productionFixture(t);
@@ -419,7 +523,7 @@ test("schedule respects reaction rules, prerequisites and parallel producer capa
         materialReduction: "20", timeReduction: "25" } } });
     await availableProducer(db, member, { Industry: 3, Reactions: 2 });
     await availableProducer(db, builder, { Industry: 3 });
-    await createPool(db, manager, { name: "Science", requirements: { Reactions: 2 } });
+    await createPool(db, manager, { name: "Science", requirements: { Industry: 3, Reactions: 2 } });
     for (const typeId of [201, 202, 203, 204]) await saveBlueprint(db, manager, { ...blueprintRecord, typeId, kind: "original", remainingRuns: null,
         me: typeId === 204 ? 10 : 0, te: typeId === 204 ? 20 : 0 });
     const plan = await advancedProduction(db, manager, { typeId: 101, quantity: 1, advanced: {
@@ -673,15 +777,20 @@ test("project tasks honor dependencies and attribute linked orders and reservati
     await responseJson(admin(path + "/status", { revision: project.revision, status: "completed" }), 409);
     let revision = 2;
     for (const next of ["APPROVED", "PRODUCTION", "READY", "TRANSIT", "DELIVERED", "COMPLETE"]) await changeOrder(db, manager, order.id, { next, revision: revision++ });
+    await responseJson(admin(path + "/status", { revision: project.revision, status: "completed" }), 409);
+    await recordReceipt(db, manager, order.id, receiptInput(revision++, 101, 4));
     await accountOrder(db, manager, order.id, { revision, operation: "actual", costs: { Materials: "30.33", Installation: "10.00", "Sale proceeds": "500.00" } });
     project = await responseJson(admin(path + "/expenses", { revision: project.revision, category: "administrative", description: "Documentation", amount: "1.55" }));
-    const fulfilled = await responseJson(regular(path));
+    const fulfilled = await responseJson(admin(path));
     assert.equal(fulfilled.progress.overall.percent, 100);
     assert.equal(fulfilled.resources.items[0].confirmed, 0);
     assert.equal(fulfilled.financial.actualRecorded, "62.00");
     assert.equal(fulfilled.financial.workOrderRecorded, "40.33");
     assert.equal(fulfilled.financial.remainingBudget, "63.00");
     assert.equal(fulfilled.financial.verifiedWallet, null);
+    const requesterView = await responseJson(regular(path));
+    assert.equal(requesterView.financial, null);
+    assert.equal(requesterView.tasks.find(task => task.id === second.taskId).actualCost, "40.33");
     assert.equal((await responseJson(regular(""))).items.find(row => row.id === project.id).progress.overall.percent, 100);
     project = await responseJson(admin(path + "/status", { revision: project.revision, status: "completed" }));
     project = await responseJson(admin(path + "/status", { revision: project.revision, status: "archived" }));
@@ -695,7 +804,7 @@ test("project tasks honor dependencies and attribute linked orders and reservati
     assert.equal((await responseJson(regular(`/${other.id}`))).progress.overall.percent, null);
 });
 
-async function approvedAllocProject(api, input, setup, activate = true) {
+async function approvedAllocProject(api, input, setup, activate = true, approvedBudget = "0") {
     const created = await responseJson(api("", input), 201);
     const path = `/${created.id}`;
     let revision = created.revision;
@@ -707,7 +816,7 @@ async function approvedAllocProject(api, input, setup, activate = true) {
     if (setup) await setup(post);
     await post("/status", { status: "planning" });
     await post("/status", { status: "pending_approval" });
-    await post("/status", { status: "approved", planRevision: created.planRevision, approvedBudget: "0" });
+    await post("/status", { status: "approved", planRevision: created.planRevision, approvedBudget });
     if (activate) await post("/status", { status: "active" });
     const payload = (operation, input = {}, requestId = crypto.randomUUID()) => ({ operation, reason: "Allocation test",
         planRevision: created.planRevision, requestId, ...input });
@@ -715,6 +824,164 @@ async function approvedAllocProject(api, input, setup, activate = true) {
 }
 
 const inventoryLine = (typeId, quantity) => ({ kind: "stock", typeId, quantity, purpose: "Approved materials" });
+
+function historicalStock(db, projectId, typeId, name) {
+    db.prepare(`WITH RECURSIVE sequence(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM sequence WHERE n<2005)
+        INSERT INTO resource_allocations (corporation,id,project_id,kind,type_id,stock_name,quantity,approved_limit,status,
+            purpose,created_by,actor,actor_name,action,reason,created_at,updated_at)
+        SELECT ?,printf('history-%s-%05d',?,n),?,'stock',?,?,1,1,'consumed','Earlier input',?,?,'Manager','consume','',
+            '2026-12-01','2026-12-01' FROM sequence`)
+        .bind(manager.corporation, projectId, projectId, typeId, name, manager.pilot, manager.pilot).all();
+}
+
+function unrelatedBlueprints(db) {
+    db.prepare(`WITH RECURSIVE sequence(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM sequence WHERE n<2005)
+        INSERT INTO corporate_blueprints (corporation,id,blueprint_type_id,kind,me,te,quantity,location,status,notes,created_at,updated_at)
+        SELECT ?,printf('unrelated-%05d',n),9999,'original',0,0,1,'Other hub','available','','2026-12-01','2026-12-01' FROM sequence`)
+        .bind(manager.corporation).all();
+}
+
+test("whole-line selection finds exact subsets with deterministic priorities and distinguishes failure outcomes", t => {
+    const line = (id, quantity, extras = {}) => ({ id, quantity, kind: "stock", typeId: 1, taskId: null, orderId: null,
+        planRevision: 3, status: "reserved", ...extras });
+    const select = (quantity, lines, explicit) => transferSelection([{ typeId: 1, quantity }], lines, "task", explicit, 3);
+    const lines = [line("a", 6), line("b", 5, { taskId: "task" }), line("c", 5), line("d", 5)];
+    assert.deepEqual(select(10, [line("a", 6), line("b", 5), line("c", 5)]).picked, ["b", "c"]);
+    assert.deepEqual(select(10, lines.reverse()).picked, ["b", "c"]);
+    assert.deepEqual(select(10, [...lines, line("single", 10)]).picked, ["single"]);
+    assert.deepEqual(select(10, lines, ["b", "d"]).picked, ["b", "d"]);
+    for (const ids of [["a", "b"], ["b"], ["b", "b"], ["b", "missing"]]) {
+        assert.equal(select(10, lines, ids).issues[0].code, "invalid_selection");
+    }
+    assert.deepEqual(select(10, [line("a", 6), line("b", 5, { planRevision: 2 }), line("c", 5, { orderId: "other" }),
+        line("d", 5, { taskId: "other" })]).issues.map(({ code, quantity }) => [code, quantity]), [["insufficient_commitments", 4]]);
+    assert.equal(select(10, [line("a", 6), line("b", 5)]).issues[0].code, "no_exact_combination");
+    const target = Number.MAX_SAFE_INTEGER;
+    assert.deepEqual(select(target, [line("a", target - 4), line("b", 5), line("c", target - 5)]).picked, ["b", "c"]);
+    const now = performance.now();
+    assert.equal(select(59999, Array.from({ length: 2000 }, (_, i) =>
+        line(String(i).padStart(4, "0"), i < 15 ? 2 ** (i + 1) : 2))).issues[0].code, "search_limit");
+    t.diagnostic(`Bounded exact selection with 2,000 lines took ${(performance.now() - now).toFixed(2)} ms locally`);
+});
+
+test("allocation pages and recovery remain available after an upgrade with thousands of historic rows and unrelated blueprints", async t => {
+    const db = await productionFixture(t, 16);
+    const admin = await projectApi(db, manager, true);
+    await stockLevel(db, manager, { item: "Mineral", previous: 0, quantity: 30 });
+    await stockLevel(db, manager, { item: "Planet Product", previous: 0, quantity: 1 });
+    const context = await approvedAllocProject(admin, { name: "Allocation recovery", resources: [
+        { typeId: 106, quantity: 3000 }, { typeId: 105, quantity: 5 }
+    ] });
+    const projectId = context.path.split("/").at(-1);
+    historicalStock(db, projectId, 106, "Mineral");
+    unrelatedBlueprints(db);
+    const held = await context.allocation("reserve", { items: [inventoryLine(106, 6)] });
+    db.migrate();
+    const start = performance.now();
+    const report = await responseJson(admin(context.path + "/allocations"));
+    const previewMs = performance.now() - start;
+    assert.equal(report.stock.find(row => row.typeId === 106).consumed, 2005);
+    assert.equal(report.allocations.length, 1);
+    assert.equal(report.allocations[0].id, held.allocations[0].id);
+    const history = await responseJson(admin(context.path + "/allocations/history"));
+    const earlier = await responseJson(admin(context.path + "/allocations/history?before=" + history.nextBefore));
+    assert.equal(history.items.length, 50);
+    assert.equal(earlier.items.length, 50);
+    assert.ok(earlier.items[0].sequence < history.items.at(-1).sequence);
+    db.prepare(`WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n<105)
+        INSERT INTO project_tasks (corporation,project_id,id,details,status,updated_at)
+        SELECT ?,?,printf('10000000-0000-4000-8000-%012d',n),'{"title":"Scheduled handling"}','draft','2026-12-01' FROM series`)
+        .bind(manager.corporation, projectId).all();
+    db.prepare(`INSERT INTO resource_allocations (corporation,id,project_id,task_id,kind,type_id,stock_name,quantity,approved_limit,status,
+            purpose,created_by,actor,actor_name,action,reason,created_at,updated_at)
+        SELECT corporation,replace(id,'10000000','20000000'),project_id,id,'stock',106,'Mineral',1,3000,'proposed',
+            'Future materials',?,?,'Manager','proposed','','2026-12-01','2026-12-01' FROM project_tasks WHERE corporation=? AND project_id=?`)
+        .bind(manager.pilot, manager.pilot, manager.corporation, projectId).all();
+    const firstActive = await responseJson(admin(context.path + "/allocations"));
+    const nextActive = await responseJson(admin(context.path + "/allocations?after=" + firstActive.nextAllocation));
+    assert.equal(firstActive.allocations.length, 100);
+    assert.equal(nextActive.allocations.length, 6);
+    assert.equal(new Set([...firstActive.allocations, ...nextActive.allocations].map(row => row.id)).size, 106);
+    const releaseAt = performance.now();
+    await context.allocation("release", { allocationId: held.allocations[0].id });
+    const releaseMs = performance.now() - releaseAt;
+    await context.allocation("reserve", { items: [inventoryLine(106, 5), inventoryLine(105, 2)] }, 409);
+    assert.equal(db.prepare("SELECT available FROM stock_balance WHERE corporation=? AND item='Mineral'")
+        .bind(manager.corporation).first().available, 30);
+    const bulk = await context.allocation("reserve", { items: [inventoryLine(106, 5), inventoryLine(105, 1)] });
+    assert.equal(bulk.allocations.length, 2);
+    await assert.rejects(findProject(db, { ...manager, corporation: 999 }, projectId), { status: 404 });
+    t.diagnostic(`Preview ${previewMs.toFixed(2)} ms, ${Buffer.byteLength(JSON.stringify(report))} bytes, release ${releaseMs.toFixed(2)} ms locally`);
+});
+
+async function exactConversionFixture(db, actor = manager) {
+    const admin = await projectApi(db, actor, true);
+    const yard = await saveFacility(db, actor, facilityInput);
+    const pool = "Exact assembly pool";
+    await createPool(db, actor, { name: pool, requirements: { Industry: 3 } });
+    await availableProducer(db, builder, { Industry: 3 });
+    const copy = await saveBlueprint(db, actor, { ...blueprintRecord, typeId: 205, remainingRuns: 5, me: 0, te: 0 });
+    for (const name of ["Mineral", " Mineral"]) {
+        db.prepare("INSERT INTO stock (corporation,item,quantity) VALUES(?,?,20)").bind(actor.corporation, name).all();
+    }
+    const context = await approvedAllocProject(admin, { name: "Exact whole lines", due: request.due, plan: { typeId: 101, quantity: 40,
+        overrides: [{ typeId: 101, blueprintTypeId: 205, activity: "manufacturing" }],
+        advanced: { facilityIds: { manufacturing: yard.id }, pools: { manufacturing: pool }, maxRunsPerJob: 5 } } },
+    post => post("/tasks/import", {}));
+    const { tasks, plan } = await responseJson(admin(context.path));
+    const job = plan.snapshot.jobs[0];
+    const task = tasks.find(row => row.sourceJob === job.id);
+    assert.equal(job.materials[0].quantity, 10);
+    const reserved = [];
+    for (const [stockName, quantity, taskId] of [[" Mineral", 6, null], ["Mineral", 5, null], ["Mineral", 5, task.id]]) {
+        const result = await context.allocation("reserve", { items: [{ ...inventoryLine(106, quantity), stockName, taskId },
+            ...(taskId ? [{ kind: "copy", blueprintId: copy.id, quantity: 5, taskId, purpose: "First assembly job" }] : [])] });
+        reserved.push(result.allocations.find(row => row.kind === "stock").id);
+    }
+    await context.post("/proposals", { operation: "generate", planRevision: 1 });
+    const read = async () => (await responseJson(admin(context.path + "/proposals"))).items.find(row => row.task_id === task.id);
+    return { admin, context, reserved, read };
+}
+
+test("proposal conversion revalidates explicit whole lines and transfers the exact automatic combination once", async t => {
+    const db = await productionFixture(t);
+    const { admin, context, reserved, read } = await exactConversionFixture(db);
+    let proposal = await read();
+    assert.deepEqual(proposal.materials.picked, [reserved[2], reserved[1]]);
+    const suffix = `/proposals/${proposal.id}`;
+    await context.post(suffix, { operation: "approve", proposalRevision: proposal.revision, budgetReason: "Reviewed" });
+    proposal = await read();
+    const convert = { operation: "convert", proposalRevision: proposal.revision, budgetReason: "Reviewed" };
+    const invalid = await context.post(suffix, { ...convert, transferIds: [reserved[0], reserved[1]] }, 409);
+    assert.match(invalid.error, /exactly cover/);
+    assert.equal(invalid.allocation.code, "invalid_selection");
+    const resize = { ...context.payload("resize", { allocationId: reserved[1], quantity: 9 }), revision: context.version() };
+    const conversion = { ...convert, revision: context.version() };
+    const race = await Promise.all([admin(context.path + suffix, conversion), admin(context.path + "/allocations", resize)]);
+    assert.deepEqual(race.map(response => response.status).sort(), [200, 409]);
+    if (race[0].status === 409) {
+        proposal = await read();
+        assert.equal(proposal.materials.issues[0].code, "no_exact_combination");
+        const detail = await responseJson(admin(context.path));
+        const corrected = await responseJson(admin(context.path + "/allocations", { ...resize, quantity: 5,
+            requestId: crypto.randomUUID(), revision: detail.revision }));
+        conversion.revision = corrected.revision;
+    }
+    const converted = await responseJson(admin(context.path + suffix, conversion));
+    assert.deepEqual(await responseJson(admin(context.path + suffix, conversion)), converted);
+    const allocations = db.prepare("SELECT id FROM resource_allocations WHERE order_id=? ORDER BY id").bind(converted.orderId).all().results;
+    assert.deepEqual(allocations.map(row => row.id), reserved.slice(1).sort());
+    const current = async () => (await board(db, manager)).orders.find(order => order.id === converted.orderId);
+    assert.deepEqual((await current()).reserved, { Mineral: 10 });
+    await changeOrder(db, manager, converted.orderId, { next: "APPROVED", revision: (await current()).revision });
+    await assignProducer(db, manager, { pool: "Exact assembly pool", order: converted.orderId, pilot: builder.pilot, revision: (await current()).revision });
+    for (const next of ["READY", "TRANSIT", "DELIVERED", "COMPLETE"]) {
+        await changeOrder(db, manager, converted.orderId, { next, revision: (await current()).revision });
+    }
+    assert.equal(db.prepare("SELECT quantity FROM stock WHERE corporation=? AND item='Mineral'").bind(manager.corporation).first().quantity, 10);
+    assert.equal(db.prepare("SELECT sum(quantity) AS total FROM resource_allocations WHERE order_id=? AND status='consumed'")
+        .bind(converted.orderId).first().total, 10);
+});
 
 test("project stock allocations share legacy availability and bulk reservations roll back or explicitly grant partial quantities", async t => {
     const db = await productionFixture(t);
@@ -778,6 +1045,7 @@ test("stock transfer preserves one commitment and terminal work orders settle it
         const current = (await board(db, manager)).orders.find(row => row.id === order.id);
         assert.equal(current.reserved.Mineral, ending === "COMPLETE" ? 6 : 4);
         await accountOrder(db, manager, order.id, { operation: "reserve", revision: current.revision });
+        historicalStock(db, context.path.split("/").at(-1), 106, "Mineral");
         let revision = current.revision + 1;
         const steps = ending === "COMPLETE" ? ["APPROVED", "PRODUCTION", "READY", "TRANSIT", "DELIVERED", ending] : [ending];
         for (const next of steps) await changeOrder(db, manager, order.id, { next, revision: revision++ });
@@ -912,7 +1180,16 @@ test("approved production proposals generate and convert once and settle transfe
     assert.equal(occupied.people.find(row => row.pilot === builder.pilot).jobs, 1);
     for (const next of ["READY", "TRANSIT", "DELIVERED", "COMPLETE"]) {
         await changeOrder(db, manager, orderId, { next, revision: (await current()).revision });
+        const reported = await responseJson(admin(context.path));
+        assert.equal(reported.tasks[0].completedQuantity, 4);
+        assert.equal(reported.tasks[0].fulfillmentQuantity, 0);
+        assert.equal(reported.progress.overall.percent, 0);
     }
+    const firstReceipt = receiptInput((await current()).revision, 101, 2);
+    const received = await recordReceipt(db, manager, orderId, firstReceipt);
+    assert.deepEqual(await recordReceipt(db, manager, orderId, firstReceipt), received);
+    assert.equal((await responseJson(admin(context.path))).progress.overall.percent, 50);
+    await recordReceipt(db, manager, orderId, receiptInput((await current()).revision, 101, 2));
     project = await responseJson(admin(context.path));
     assert.equal(project.progress.overall.percent, 100);
     assert.deepEqual({ ...balance() }, { quantity: 4, available: 4, project_reserved: 0, order_reserved: 0 });
@@ -930,6 +1207,578 @@ test("approved production proposals generate and convert once and settle transfe
     assert.equal(projects.items.find(row => row.id === project.id).progress.overall.percent, 100);
     const consumed = (await responseJson(dashboard("/inventory"))).stock.find(row => row.item === "Mineral");
     assert.equal(consumed.historicallyConsumed, "2");
+});
+
+test("Rifter order linking shares proposal requirements and partial cancellation conserves stock and copy runs", async t => {
+    const db = await rifterFixture(t);
+    unrelatedBlueprints(db);
+    const admin = await projectApi(db, manager, true);
+    const yard = await saveFacility(db, manager, facilityInput);
+    const pool = "Assembly pool";
+    await createPool(db, manager, { name: pool, requirements: { Industry: 3 } });
+    await availableProducer(db, builder, { Industry: 3 });
+    const copy = await saveBlueprint(db, manager, { ...blueprintRecord, typeId: 691, remainingRuns: 2, me: 0, te: 0 });
+    const context = await approvedAllocProject(admin, { name: "Rifter settlement", due: request.due,
+        plan: { typeId: 587, quantity: 2, advanced: { facilityIds: { manufacturing: yard.id }, pools: { manufacturing: pool } } } },
+    post => post("/tasks/import", {}));
+    const detail = await responseJson(admin(context.path));
+    const [task] = detail.tasks;
+    const [job] = detail.plan.snapshot.jobs;
+    assert.equal(job.runs, 2);
+    for (const material of job.materials) await stockLevel(db, manager, { item: material.name, previous: 0, quantity: material.quantity });
+    await context.allocation("reserve", { items: [...job.materials.map(row => ({ ...inventoryLine(row.typeId, row.quantity), taskId: task.id })),
+        { kind: "copy", blueprintId: copy.id, quantity: job.runs, taskId: task.id, purpose: "Rifter runs" }] });
+    await context.post("/proposals", { operation: "generate", planRevision: 1 });
+    let [proposal] = (await responseJson(admin(context.path + "/proposals"))).items;
+    assert.equal(proposal.readiness, "ready_for_review");
+    await context.post(`/proposals/${proposal.id}`, { operation: "approve", proposalRevision: proposal.revision, budgetReason: "Expense approved" });
+    [proposal] = (await responseJson(admin(context.path + "/proposals"))).items;
+    const order = { ...request, id: crypto.randomUUID(), item: task.item, quantity: task.quantity,
+        pickup: proposal.pickup, destination: proposal.destination, due: proposal.due, plan: { kind: "Manufacturing", pool } };
+    const wrong = await createOrder(db, manager, order);
+    const link = { operation: "link_order", proposalId: proposal.id, proposalRevision: proposal.revision,
+        orderId: wrong.id, budgetReason: "Expense approved" };
+    const taskPath = `/tasks/${task.id}`;
+    await context.post(taskPath, { operation: "link_order", orderId: wrong.id }, 409);
+    await context.post(taskPath, link, 409);
+    assert.equal((await responseJson(admin(context.path))).tasks[0].order, null);
+    const matching = await createOrder(db, manager, { ...order, id: crypto.randomUUID(), plan: { ...order.plan,
+        materials: Object.fromEntries(job.materials.map(row => [row.name, row.quantity])) } });
+    const linked = await context.post(taskPath, { ...link, orderId: matching.id });
+    assert.equal(linked.orderId, matching.id);
+    const current = async () => (await board(db, manager)).orders.find(row => row.id === matching.id);
+    const change = async (next, reconciliation) => changeOrder(db, manager, matching.id, {
+        revision: (await current()).revision, next, reconciliation });
+    await change("APPROVED");
+    await assignProducer(db, manager, { pool, order: matching.id, pilot: builder.pilot, quantity: 1, revision: (await current()).revision });
+    await change("finish-0");
+    await assert.rejects(change("CANCELLED"), { status: 409 });
+    assert.equal((await current()).batches[0].done, true);
+    historicalStock(db, context.path.split("/").at(-1), 34, "Tritanium");
+    const review = await cancellationDetails(db, manager, matching.id);
+    await assert.rejects(cancellationDetails(db, member, matching.id), { status: 403 });
+    const rec = { reason: "Verified input log and returned remaining materials", custody: "One Rifter held at assembly, pending manual Stock verification",
+        lines: review.lines.map(({ kind, id, quantity }) => ({ kind, id, consumed: quantity / 2 })) };
+    await assert.rejects(change("CANCELLED", { ...rec, lines: rec.lines.slice(1) }), { status: 409 });
+    assert.equal(db.prepare("SELECT consumed_runs FROM corporate_blueprints WHERE id=?").bind(copy.id).first().consumed_runs, 0);
+    const attempt = () => changeOrder(db, manager, matching.id, { next: "CANCELLED", revision: review.revision, reconciliation: rec });
+    const race = await Promise.allSettled([attempt(), attempt()]);
+    assert.equal(race.filter(result => result.status === "fulfilled").length, 1);
+    await assert.rejects(attempt(), { status: 409 });
+    const settled = await cancellationDetails(db, manager, matching.id);
+    assert.equal(settled.review.priorStatus, "BATCHES");
+    assert.equal(settled.review.pilot, manager.pilot);
+    for (const material of job.materials) {
+        const row = db.prepare("SELECT quantity,available FROM stock_balance WHERE item=?").bind(material.name).first();
+        assert.deepEqual({ ...row }, { quantity: material.quantity / 2, available: material.quantity / 2 });
+    }
+    assert.equal(db.prepare("SELECT consumed_runs FROM corporate_blueprints WHERE id=?").bind(copy.id).first().consumed_runs, 1);
+    const history = await responseJson(admin(context.path + "/allocations/history"));
+    assert.equal(history.items.filter(row => row.action === "cancellation_consumed").length, 5);
+    assert.equal(history.items.filter(row => row.action === "cancellation_recovered").length, 5);
+    assert.equal((await responseJson(admin(context.path))).tasks[0].completedQuantity, 1);
+    const cancelled = await current();
+    await accountOrder(db, manager, cancelled.id, { revision: cancelled.revision, operation: "actual",
+        requestId: crypto.randomUUID(), costs: { Materials: "34.12", Installation: "0.09" }, reason: "Verified incurred costs on one finished hull" });
+    const costs = (await responseJson(admin(context.path))).financial;
+    assert.equal(costs.actualRecorded, "34.21");
+    assert.equal(costs.openConverted, "0.00");
+    assert.equal(db.prepare("SELECT consumed_runs FROM corporate_blueprints WHERE id=?").bind(copy.id).first().consumed_runs, 1);
+});
+
+test("financial boundaries protect project snapshots, activity and proposals while related pilots retain order costs", async t => {
+    const db = await productionFixture(t);
+    const admin = await projectApi(db, manager, true);
+    const owner = await projectApi(db, member, true);
+    const assigned = await projectApi(db, builder, true);
+    const requester = { ...member, pilot: 4, name: "Requester" };
+    const unrelated = { ...member, pilot: 5, name: "Unrelated" };
+    const requestApi = await projectApi(db, requester, true);
+    const ordinary = await projectApi(db, unrelated, true);
+    let taskId;
+    const context = await approvedAllocProject(admin, { name: "Private Rifter estimates", manager: member.pilot,
+        estimatedBudget: "777.23", plan: { typeId: 101, quantity: 4, advanced: {
+            costs: { prices: [{ typeId: 101, manual: "12345.67" }] } } },
+        due: request.due }, async post => {
+        ({ taskId } = await post("/tasks", { title: "Get Assembly", category: "procurement", typeId: 101, quantity: 4,
+            estimate: "44.55" }, 201));
+    }, true, "512.17");
+    await context.post("/expenses", { description: "Private invoice", amount: "6.13" });
+    await context.post("/proposals", { operation: "generate", planRevision: 1 });
+    const queue = context.path + "/proposals";
+    const originals = await responseJson(admin(queue));
+    const proposal = originals.items.find(row => row.task_id === taskId);
+    await context.post(`/proposals/${proposal.id}`, { operation: "edit", proposalRevision: proposal.revision, estimate: "48.65",
+        pickup: "Yard", destination: "HQ", due: request.due });
+    const pending = await responseJson(admin(`${queue}/${proposal.id}`));
+    await context.post(`/proposals/${proposal.id}`, { operation: "approve", proposalRevision: pending.revision, budgetReason: "Private override note" });
+    const order = await createOrder(db, requester, { ...request, id: crypto.randomUUID(), item: "Assembly", quantity: 4,
+        plan: { kind: "Procurement", estimate: { Materials: "44.55" } } });
+    await context.post(`/tasks/${taskId}`, { operation: "link_order", orderId: order.id });
+    await changeOrder(db, manager, order.id, { next: "APPROVED", revision: 1 });
+    await changeOrder(db, builder, order.id, { next: "PRODUCTION", revision: 2 });
+    await accountOrder(db, manager, order.id, { revision: 3, operation: "actual", costs: { Materials: "34.56" },
+        reason: "Private order invoice" });
+    const author = await responseJson(owner(context.path));
+    assert.equal(author.financial.approvedBudget, "512.17");
+    assert.equal(author.financial.actualRecorded, "40.69");
+    assert.equal(author.expenses[0].description, "Private invoice");
+    assert.equal((await responseJson(owner(`${context.path}/plans/1`))).parameters.advanced.costs.prices[0].manual, "12345.67");
+    const managerQueue = await responseJson(owner(queue));
+    assert.equal(managerQueue.items.find(row => row.id === proposal.id).settings.estimate, "48.65");
+    for (const viewer of [assigned, requestApi, ordinary]) {
+        const detail = await responseJson(viewer(context.path));
+        assert.equal(detail.financial, null);
+        assert.equal(detail.approval.budget, undefined);
+        assert.deepEqual(detail.expenses, []);
+        assert.equal(detail.plan.snapshot.costs, undefined);
+        assert.equal(detail.plan.parameters, undefined);
+        assert.ok(detail.plan.snapshot.jobs.every(job => job.installationCost === undefined));
+        const text = JSON.stringify(await responseJson(viewer(`${queue}/history`)));
+        assert.doesNotMatch(text, /48\.65|512\.17|Private override note/);
+        assert.equal((await responseJson(viewer(`${context.path}/plans/1`))).snapshot.costs, undefined);
+        assert.doesNotMatch(JSON.stringify(await responseJson(viewer(`${context.path}/activity`))), /Private invoice|777\.23|512\.17|Private override note/);
+        assert.equal((await responseJson(viewer(queue))).budget, null);
+        assert.equal((await responseJson(viewer())).items.find(row => row.id === author.id).financial, null);
+    }
+    assert.equal((await responseJson(ordinary(context.path))).tasks.find(row => row.id === taskId).order.estimate, null);
+    const boardOrder = async who => (await board(db, who)).orders.find(row => row.id === order.id);
+    for (const who of [manager, member, builder, requester]) {
+        assert.equal((await boardOrder(who)).actual.Materials, "34.56");
+        assert.equal((await expenditureHistory(db, who, order.id)).items[0].reason, "Private order invoice");
+    }
+    const other = await approvedAllocProject(admin, { name: "Unrelated project", estimatedBudget: "81.05" });
+    assert.equal((await responseJson(owner(other.path))).financial, null);
+    await responseJson(owner(`${context.path}/expenses`, { revision: author.revision, description: "Forbidden expense", amount: "1" }), 403);
+    assert.equal((await boardOrder(unrelated)).actual, null);
+    assert.equal((await boardOrder(unrelated)).plan.estimate, null);
+    await assert.rejects(expenditureHistory(db, unrelated, order.id), { status: 403 });
+    await assert.rejects(expenditureHistory(db, { ...manager, corporation: 999 }, order.id), { status: 404 });
+    await assert.rejects(browserLogin({ DB: db }, { ...member, corporation: 999 }, true), { status: 403 });
+    assert.equal((await handle(new Request(origin + "/api/projects" + context.path), { DB: db, PUBLIC_ORIGIN: origin }, true)).status, 401);
+});
+
+test("cancelled order expenditure is append-only, idempotent and leaves custody and reservations unchanged", async t => {
+    const db = database(t, 15);
+    const order = await createOrder(db, member, { ...request, id: crypto.randomUUID(), plan: { kind: "Manufacturing" } });
+    db.prepare("UPDATE orders SET status='CANCELLED' WHERE id=?").bind(order.id).run();
+    db.prepare("INSERT INTO orders(corporation,id,item,quantity,pickup,destination,due,notes,requester,requestedBy,status,history,actual) " +
+        "VALUES (?,?,?,1,?,?,?,?,?,?,'COMPLETE','[]',?)")
+        .bind(manager.corporation, request.id, "Legacy", request.pickup, request.destination, request.due, "", member.pilot, member.name,
+            '{"Installation":"1.03"}').run();
+    db.migrate();
+    assert.equal((await expenditureHistory(db, manager, request.id)).items.length, 0);
+    const exact = { revision: 1, operation: "actual", requestId: crypto.randomUUID(),
+        costs: { Materials: "999999999999.99", Installation: "999999999999.98" }, reason: "Verified invoice" };
+    await assert.rejects(accountOrder(db, member, order.id, exact), { status: 403 });
+    await assert.rejects(accountOrder(db, manager, order.id, { ...exact, costs: {} }), { status: 400 });
+    await assert.rejects(accountOrder(db, manager, order.id, { ...exact, reason: "" }), { status: 400 });
+    const same = await Promise.all([accountOrder(db, manager, order.id, exact), accountOrder(db, manager, order.id, exact)]);
+    assert.deepEqual(same[0], same[1]);
+    await assert.rejects(accountOrder(db, manager, order.id, { ...exact, reason: "Unrelated replay" }), { status: 409 });
+    const correction = (reason, costs) => ({ ...exact, revision: 2, requestId: crypto.randomUUID(), reason, costs });
+    await assert.rejects(accountOrder(db, manager, order.id, correction("", { Materials: "10.21" })), { status: 400 });
+    const racing = await Promise.allSettled([
+        accountOrder(db, manager, order.id, correction("Corrected first invoice", { Materials: "10.21" })),
+        accountOrder(db, manager, order.id, correction("Corrected alternate invoice", { Materials: "12.13" }))
+    ]);
+    assert.equal(racing.filter(result => result.status === "fulfilled").length, 1);
+    assert.equal(racing.find(result => result.status === "rejected").reason.status, 409);
+    const history = await expenditureHistory(db, manager, order.id);
+    assert.deepEqual(history.items.map(row => row.classification), ["corrected", "recorded"]);
+    assert.equal(history.items[0].previous.Materials, "999999999999.99");
+    assert.equal(history.items[1].previous, null);
+    const current = (await board(db, manager)).orders.find(row => row.id === order.id);
+    assert.deepEqual(current.actual, history.items[0].resulting);
+    assert.equal(current.status, "CANCELLED");
+    assert.deepEqual(current.reserved, {});
+    assert.equal((await responseJson((await commandApi(db, manager))("/financial"))).unlinkedOrders.recorded,
+        history.items[0].resulting.Materials === "10.21" ? "11.24" : "13.16");
+    assert.throws(() => db.prepare("UPDATE orders SET actual=NULL WHERE id=?").bind(order.id).run(), /requires an audit event/);
+    assert.throws(() => db.prepare("DELETE FROM order_expenditure_events WHERE order_id=?").bind(order.id).run(), /immutable/);
+});
+
+test("proposal approvals share one budget and conversion moves the commitment without counting its estimate twice", async t => {
+    const db = await productionFixture(t);
+    const admin = await projectApi(db, manager, true);
+    const context = await approvedAllocProject(admin, { name: "Shared spending limit", due: request.due, estimatedBudget: "0" },
+        async post => {
+            for (const title of ["First acquisition", "Second acquisition"]) {
+                await post("/tasks", { title, quantity: 1, typeId: 101, category: "procurement",
+                    estimate: "0", creditsResource: false, due: request.due }, 201);
+            }
+        }, true, "100.00");
+    const path = context.path + "/proposals";
+    const refresh = () => responseJson(admin(path));
+    await context.post("/proposals", { operation: "generate", planRevision: null });
+    const initial = (await refresh()).items;
+    assert.equal(initial.length, 2);
+    for (const [index, row] of initial.entries()) {
+        await context.post(`/proposals/${row.id}`, { operation: "edit", proposalRevision: row.revision,
+            pickup: "Yard", destination: "HQ", due: request.due, estimate: index === 0 ? "60.09" : "50.02" });
+    }
+    const ready = await refresh();
+    const approve = (row, reason, revision) => admin(`${path}/${row.id}`, {
+        operation: "approve", revision, proposalRevision: row.revision, budgetReason: reason });
+    const race = await Promise.all(ready.items.map(row => approve(row, undefined, ready.revision)));
+    assert.deepEqual(race.map(row => row.status).sort(), [200, 409]);
+    let current = await refresh();
+    const selected = current.items.find(row => row.status === "approved");
+    const second = current.items.find(row => row.id !== selected.id);
+    assert.equal(current.budget.approvedUnconverted, selected.estimate);
+    await responseJson(approve(second, undefined, current.revision), 409);
+    await responseJson(approve(second, "Authorized seasonal overrun", current.revision));
+    current = await refresh();
+    assert.equal(current.budget.approvedUnconverted, "110.11");
+    assert.equal(current.budget.projected, "110.11");
+    const approvalHistory = await responseJson(admin(path + "/history"));
+    const decision = approvalHistory.find(event => event.data.budget?.reason === "Authorized seasonal overrun");
+    assert.equal(decision.actor, manager.pilot);
+    assert.equal(decision.data.budget.report.additional, second.estimate);
+    assert.equal(decision.data.budget.report.budget, "100.00");
+    const selectedReady = current.items.find(row => row.id === selected.id);
+    const conversion = { operation: "convert", revision: current.revision, proposalRevision: selectedReady.revision };
+    await responseJson(admin(`${path}/${selected.id}`, conversion), 409);
+    const converted = await responseJson(admin(`${path}/${selected.id}`, { ...conversion, budgetReason: "Confirmed overrun at conversion" }));
+    let report = (await responseJson(admin(context.path))).financial;
+    assert.equal(report.approvedUnconverted, second.estimate);
+    assert.equal(report.openConverted, selected.estimate);
+    assert.equal(report.projectedTotal, "110.11");
+    const order = async () => (await board(db, manager)).orders.find(row => row.id === converted.orderId);
+    const move = async next => changeOrder(db, manager, converted.orderId, { next, revision: (await order()).revision });
+    await move("APPROVED");
+    await move("PRODUCTION");
+    await accountOrder(db, manager, converted.orderId, { revision: (await order()).revision, operation: "actual",
+        costs: { Materials: "22.03" }, reason: "Procurement cost already incurred" });
+    report = (await responseJson(admin(context.path))).financial;
+    assert.equal(report.projectedTotal, "110.11");
+    await move("CANCELLED");
+    report = (await responseJson(admin(context.path))).financial;
+    assert.equal(report.actualRecorded, "22.03");
+    assert.equal(report.openConverted, "0.00");
+    assert.equal(report.approvedUnconverted, second.estimate);
+    assert.equal(report.overBudget, false);
+    await accountOrder(db, manager, converted.orderId, { revision: (await order()).revision, operation: "actual",
+        costs: { Materials: "100.01" }, reason: "Supplier invoice correction" });
+    report = (await responseJson(admin(context.path))).financial;
+    assert.equal(report.actualRecorded, "100.01");
+    assert.equal(report.remainingBudget, "-0.01");
+    assert.equal(report.overBudget, true);
+    const projectPost = async (section, input, expected = 200) => responseJson(admin(context.path + section, {
+        ...input, revision: (await responseJson(admin(context.path))).revision
+    }), expected);
+    await projectPost("/status", { status: "on_hold" });
+    await projectPost("/status", { status: "planning" });
+    await projectPost("", { estimatedBudget: "140.12" });
+    await projectPost("/status", { status: "pending_approval" });
+    await projectPost("/status", { status: "approved", approvedBudget: "70", planRevision: null }, 409);
+    await projectPost("/status", { status: "approved", approvedBudget: "70", planRevision: null, reason: "Manager reviewed carried expenditure" });
+    const resumed = await responseJson(admin(context.path));
+    assert.equal(resumed.financial.revisedEstimate, "140.12");
+    assert.equal(resumed.financial.actualRecorded, "100.01");
+    assert.equal(resumed.financial.approvedUnconverted, "0.00");
+    assert.equal(resumed.activity.items[0].data.budgetDecision.actual, "100.01");
+});
+
+test("forecast projection retains uncommitted scope and identifies unknown costs without inventing a precise total", async t => {
+    const db = await productionFixture(t);
+    const admin = await projectApi(db, manager, true);
+    let taskId;
+    const context = await approvedAllocProject(admin, { name: "Forecast reconciliation", estimatedBudget: "100.07" }, async post => {
+        ({ taskId } = await post("/tasks", { title: "Acquire Assembly", category: "procurement", typeId: 101, quantity: 1,
+            estimate: "60.03", due: request.due }, 201));
+    }, true, "200");
+    await context.post("/proposals", { operation: "generate", planRevision: null });
+    let queue = await responseJson(admin(context.path + "/proposals"));
+    const row = queue.items.find(row => row.task_id === taskId);
+    const path = `/proposals/${row.id}`;
+    await context.post(path, { operation: "edit", proposalRevision: row.revision, pickup: "Yard", destination: "HQ", due: request.due });
+    queue = await responseJson(admin(context.path + "/proposals"));
+    await context.post(path, { operation: "approve", proposalRevision: queue.items.find(item => item.id === row.id).revision });
+    const report = (await responseJson(admin(context.path))).financial;
+    assert.equal(report.approvedUnconverted, "60.03");
+    assert.equal(report.uncommittedForecast, "40.04");
+    assert.equal(report.projectedTotal, "100.07");
+    const unknown = await approvedAllocProject(admin, { name: "Unknown project forecast" });
+    const incomplete = (await responseJson(admin(unknown.path))).financial;
+    assert.equal(incomplete.projectedTotal, null);
+    assert.equal(incomplete.knownExposure, "0.00");
+});
+
+test("migration 0016 retains approved and converted commitments, manual expenses and legacy terminal actuals", async t => {
+    const db = await productionFixture(t, 15);
+    const admin = await projectApi(db, manager, true);
+    const context = await approvedAllocProject(admin, { name: "Schema 15 finance", estimatedBudget: "20.98", due: request.due },
+        async post => {
+            for (const title of ["First acquisition", "Second acquisition"]) {
+                await post("/tasks", { title, quantity: 1, typeId: 101, category: "procurement", estimate: "4.56", due: request.due }, 201);
+            }
+        }, true, "90");
+    await context.post("/expenses", { category: "administrative", description: "Existing overhead", amount: "1.43" });
+    await context.post("/proposals", { operation: "generate", planRevision: null });
+    const path = context.path + "/proposals";
+    for (const row of (await responseJson(admin(path))).items) {
+        const suffix = `/proposals/${row.id}`;
+        await context.post(suffix, { operation: "edit", proposalRevision: row.revision, pickup: "Yard", destination: "HQ", due: request.due });
+        const edit = await responseJson(admin(`${path}/${row.id}`));
+        await context.post(suffix, { operation: "approve", proposalRevision: edit.revision });
+    }
+    const [first] = (await responseJson(admin(path))).items;
+    const linked = await context.post(`/proposals/${first.id}`, { operation: "convert", proposalRevision: first.revision });
+    db.prepare("UPDATE orders SET status='COMPLETE',actual=? WHERE id=?").bind('{"Materials":"3.27"}', linked.orderId).run();
+    const cancelled = await createOrder(db, manager, { ...request, id: crypto.randomUUID() });
+    db.prepare("UPDATE orders SET status='CANCELLED',actual=? WHERE id=?").bind('{"Hauling":"2.17"}', cancelled.id).run();
+    const before = await responseJson(admin(context.path));
+    const oldQueue = await responseJson(admin(path));
+    assert.equal(before.financial.actualRecorded, "4.70");
+    assert.equal(before.financial.approvedUnconverted, "4.56");
+    db.migrate(16);
+    const after = await responseJson(admin(context.path));
+    assert.deepEqual(after.financial, before.financial);
+    assert.deepEqual(after.expenses, before.expenses);
+    assert.deepEqual((await responseJson(admin(path))).items.map(row => [row.id, row.order_id, row.status]),
+        oldQueue.items.map(row => [row.id, row.order_id, row.status]));
+    assert.equal((await board(db, manager)).orders.find(row => row.id === cancelled.id).actual.Hauling, "2.17");
+    assert.equal((await expenditureHistory(db, manager, linked.orderId)).items.length, 0);
+    assert.equal((await expenditureHistory(db, manager, cancelled.id)).items.length, 0);
+    await accountOrder(db, manager, cancelled.id, { operation: "actual", revision: 1,
+        costs: { Hauling: "2.19" }, reason: "Verified revised invoice", requestId: crypto.randomUUID() });
+    const recorded = await expenditureHistory(db, manager, cancelled.id);
+    db.migrate();
+    assert.deepEqual(await expenditureHistory(db, manager, cancelled.id), recorded);
+    assert.equal((await board(db, manager)).orders.find(row => row.id === cancelled.id).actual.Hauling, "2.19");
+});
+
+test("industrial closure records verified target stock or a formal exception and preserves unsettled task holds", async t => {
+    const db = await rifterFixture(t);
+    const admin = await projectApi(db, manager, true);
+    const input = { name: "Rifter objectives", plan: { typeId: 587, quantity: 2, advanced: {} } };
+    const closure = { status: "completed", completion: { method: "stock", reference: "Verified corporation storage" } };
+    const empty = await approvedAllocProject(admin, input);
+    await empty.post("/status", { status: "completed" }, 409);
+    await empty.post("/status", closure, 409);
+    await stockLevel(db, manager, { item: "Rifter", previous: 0, quantity: 2 });
+    await empty.post("/status", closure);
+    let project = await responseJson(admin(empty.path));
+    assert.equal(project.activity.items[0].data.completion.outcome, "fulfilled");
+    const cancelled = await approvedAllocProject(admin, { ...input, plan: { ...input.plan, quantity: 3 } }, post => post("/tasks/import", {}));
+    project = await responseJson(admin(cancelled.path));
+    for (const task of project.tasks) await cancelled.post(`/tasks/${task.id}`, { operation: "progress", status: "cancelled" });
+    await cancelled.post("/status", closure, 409);
+    await cancelled.post("/status", { status: "completed", completion: { method: "waiver", reference: "Manager approved ending the campaign with two Rifter hulls" } });
+    project = await responseJson(admin(cancelled.path));
+    assert.equal(project.activity.items[0].data.completion.outcome, "with_exceptions");
+    assert.deepEqual(project.completion, project.activity.items[0].data.completion);
+
+    const worked = await approvedAllocProject(admin, { ...input, plan: { ...input.plan, quantity: 3 } }, post => post("/tasks/import", {}));
+    const [task] = (await responseJson(admin(worked.path))).tasks;
+    await stockLevel(db, manager, { item: "Tritanium", previous: 0, quantity: 32000 });
+    await worked.allocation("reserve", { items: [{ ...inventoryLine(34, 32000), taskId: task.id }] });
+    await worked.post(`/tasks/${task.id}`, { operation: "progress", status: "ready" });
+    await worked.post(`/tasks/${task.id}`, { operation: "progress", status: "completed", completedQuantity: task.quantity });
+    await worked.post("/status", { status: "cancelled" }, 409);
+    await worked.post("/status", { status: "completed", completion: { method: "waiver", reference: "Closure approved" } }, 409);
+    assert.equal((await responseJson(admin(worked.path + "/allocations"))).allocations[0].status, "reserved");
+});
+
+test("upgraded legacy reservations survive started, shipped and delivered cancellation until reconciled", async t => {
+    const db = database(t, 13);
+    const { id } = await createOrder(db, manager, { ...request, id: crypto.randomUUID(),
+        plan: { kind: "Manufacturing", materials: { Mineral: 8 } } });
+    await stockLevel(db, manager, { item: "Mineral", previous: 0, quantity: 10 });
+    await accountOrder(db, manager, id, { operation: "reserve", revision: 1 });
+    db.prepare("UPDATE orders SET status='PRODUCTION',revision=3 WHERE id=?").bind(id).run();
+    db.migrate();
+    const order = async () => (await board(db, manager)).orders.find(row => row.id === id);
+    const change = async next => changeOrder(db, manager, id, { next, revision: (await order()).revision });
+    const available = () => db.prepare("SELECT quantity,available FROM stock_balance WHERE item='Mineral'").bind().first();
+    await assert.rejects(change("CANCELLED"), { status: 409 });
+    await change("APPROVED"); // A released assignment still needs verified consumption.
+    await assert.rejects(change("CANCELLED"), { status: 409 });
+    await change("PRODUCTION");
+    for (const state of ["READY", "TRANSIT", "DELIVERED"]) {
+        await change(state);
+        await assert.rejects(change("CANCELLED"), { status: 409 });
+        assert.deepEqual({ ...available() }, { quantity: 10, available: 2 });
+    }
+    assert.throws(() => db.prepare("UPDATE orders SET status='CANCELLED' WHERE id=?").bind(id).run(), /requires reconciliation/);
+    const review = await cancellationDetails(db, manager, id);
+    const reconciliation = { reason: "Confirmed the entire material issue was consumed", custody: "Output delivered, receiving pilot reviewing receipt",
+        lines: [{ ...review.lines[0], consumed: 8 }] };
+    await changeOrder(db, manager, id, { revision: review.revision, next: "CANCELLED", reconciliation });
+    assert.deepEqual({ ...available() }, { quantity: 2, available: 2 });
+    await assert.rejects(change("COMPLETE"), { status: 403 });
+    assert.deepEqual({ ...available() }, { quantity: 2, available: 2 });
+});
+
+test("the shared manual link categories accept compatible orders and reject mismatched catalog items", async t => {
+    const db = await productionFixture(t);
+    const admin = await projectApi(db, manager, true);
+    const taskIds = new Map();
+    const specifications = Object.entries(orderKinds).map(([category, kind]) => [category, categoryFields[kind] ?? {}]);
+    const context = await approvedAllocProject(admin, { name: "Manual work category links" }, async post => {
+        for (const [category] of specifications) {
+            const task = await post("/tasks", { title: category, typeId: 101, quantity: 4, category }, 201);
+            taskIds.set(category, task.taskId);
+        }
+    });
+    const wrong = await createOrder(db, manager, { ...request, id: crypto.randomUUID(), item: "Mineral", quantity: 4 });
+    for (const [category, fields] of specifications) {
+        const taskPath = `/tasks/${taskIds.get(category)}`;
+        await context.post(taskPath, { operation: "link_order", orderId: wrong.id }, 400);
+        const order = await createOrder(db, manager, { ...request, id: crypto.randomUUID(), item: "Assembly", quantity: 4,
+            plan: { kind: orderKinds[category], fields } });
+        await context.post(taskPath, { operation: "link_order", orderId: order.id });
+    }
+    assert.ok((await responseJson(admin(context.path))).tasks.every(task => task.order?.status === "REQUESTED"));
+});
+
+async function dispatchFixture(t) {
+    const db = await productionFixture(t);
+    const admin = await projectApi(db, manager, true);
+    const yard = await saveFacility(db, manager, facilityInput);
+    const pool = "Assembly";
+    await createPool(db, manager, { name: pool, requirements: { Industry: 3 } });
+    await availableProducer(db, builder, { Industry: 3 }, 1);
+    await stockLevel(db, manager, { item: "Mineral", previous: 0, quantity: 20 });
+    const project = (quantity = 4) => approvedAllocProject(admin, { name: "Dispatch fixture", due: request.due,
+        plan: { typeId: 101, quantity, overrides: [{ typeId: 101, blueprintTypeId: 205, activity: "manufacturing" }],
+            advanced: { facilityIds: { manufacturing: yard.id }, pools: { manufacturing: pool }, maxRunsPerJob: 1 } } },
+    post => post("/tasks/import", {}));
+    const blueprint = (input = {}) => saveBlueprint(db, manager, { ...blueprintRecord, typeId: 205, remainingRuns: 1, me: 0, te: 0, ...input });
+    const convert = async context => {
+        const { tasks: [task] } = await responseJson(admin(context.path));
+        const copy = await blueprint();
+        await context.allocation("reserve", { items: [{ ...inventoryLine(106, 2), taskId: task.id },
+            { kind: "copy", blueprintId: copy.id, quantity: 1, taskId: task.id, purpose: "Approved run" }] });
+        await context.post("/proposals", { operation: "generate", planRevision: 1 });
+        const queue = () => responseJson(admin(context.path + "/proposals"));
+        let proposal = (await queue()).items.find(row => row.task_id === task.id);
+        const path = `/proposals/${proposal.id}`;
+        await context.post(path, { operation: "approve", proposalRevision: proposal.revision, budgetReason: "Test reviewed" });
+        proposal = (await queue()).items.find(row => row.id === proposal.id);
+        const { orderId } = await context.post(path, { operation: "convert", proposalRevision: proposal.revision, budgetReason: "Test reviewed" });
+        const order = db.prepare("SELECT revision FROM orders WHERE id=?").bind(orderId).first();
+        return changeOrder(db, manager, orderId, { next: "APPROVED", revision: order.revision });
+    };
+    return { db, admin, yard, pool, project, blueprint, convert };
+}
+
+test("industrial dispatch agrees with the board and dashboard and rejects stale, incomplete or unavailable producers", async t => {
+    const { db, admin, yard, pool, project, convert } = await dispatchFixture(t);
+    const context = await project();
+    const order = await convert(context);
+    const overview = await commandApi(db, builder);
+    const claim = () => changeOrder(db, builder, order.id, { next: "PRODUCTION", revision: order.revision });
+    const assign = membership => assignProducer(db, manager, { pool, order: order.id, revision: order.revision, pilot: builder.pilot }, membership);
+    const status = async status => responseJson(admin(context.path + "/status",
+        { status, revision: (await responseJson(admin(context.path))).revision }));
+    const producer = db.prepare("SELECT skills,updated,slots,untilUtc FROM producers WHERE pilot=?").bind(builder.pilot).first();
+    const mismatch = async code => {
+        const verdict = await industrialOrderEligibility(db, manager.corporation, order.id, builder.pilot);
+        assert.deepEqual(verdict.blockers.map(row => row.code), [code]);
+        assert.equal(verdict.eligible, false);
+        assert.equal((await responseJson(overview())).work.items.some(row => row.id === order.id && row.claimable), false);
+        assert.equal((await board(db, builder)).orders.find(row => row.id === order.id).actions.some(action => action.next === "PRODUCTION"), false);
+        const rejected = error => error.status === 409 && error.eligibility.blockers[0].code === code;
+        await assert.rejects(claim(), rejected);
+        await assert.rejects(() => assign(), rejected);
+    };
+    const profile = overrides => {
+        const row = { ...producer, ...overrides };
+        db.prepare("UPDATE producers SET skills=?,updated=?,slots=?,untilUtc=? WHERE pilot=?")
+            .bind(row.skills, row.updated, row.slots, row.untilUtc, builder.pilot).run();
+    };
+    const initialBoard = await board(db, builder);
+    assert.ok(initialBoard.orders.find(row => row.id === order.id).actions.some(action => action.next === "PRODUCTION"));
+    profile({ updated: "2000-01-01T00:00:00.000Z" });
+    assert.notEqual((await board(db, builder, initialBoard.version)).version, initialBoard.version);
+    await mismatch("stale_skills");
+    profile({ skills: "{}" });
+    await mismatch("required_skills");
+    profile({ slots: null });
+    await mismatch("availability_missing");
+    profile({ untilUtc: "2000-01-01T00:00:00.000Z" });
+    await mismatch("availability_expired");
+    profile({});
+    db.prepare("UPDATE orders SET plan=json_set(plan,'$.pool','') WHERE id=?").bind(order.id).run();
+    await mismatch("producer_pool");
+    db.prepare("UPDATE orders SET plan=json_set(plan,'$.pool',?) WHERE id=?").bind(pool, order.id).run();
+    db.prepare("UPDATE production_pools SET requirements=? WHERE name=?").bind('{"Industry":1}', pool).run();
+    await mismatch("producer_pool");
+    db.prepare("UPDATE production_pools SET requirements=? WHERE name=?").bind('{"Industry":3,"Science":2}', pool).run();
+    await mismatch("required_skills");
+    db.prepare("UPDATE production_pools SET requirements=? WHERE name=?").bind('{"Industry":3}', pool).run();
+    db.prepare("UPDATE production_facilities SET profile=json_set(profile,'$.activities.manufacturing.timeReduction','5') WHERE id=?").bind(yard.id).run();
+    await mismatch("facility");
+    db.prepare("UPDATE production_facilities SET profile=json_set(profile,'$.activities.manufacturing.timeReduction','0') WHERE id=?").bind(yard.id).run();
+    await status("on_hold");
+    await mismatch("project_inactive");
+    assert.equal((await workload(db, manager)).items.find(row => row.orderStatus === "APPROVED").blockers[0].code, "project_inactive");
+    assert.equal((await responseJson(admin(context.path))).tasks[0].industrial.assignment.blockers[0].code, "project_inactive");
+    await status("active");
+    const task = (await responseJson(admin(context.path))).tasks[0];
+    db.prepare("UPDATE project_tasks SET details=json_set(details,'$.dependencies',json(?)) WHERE id=?")
+        .bind(JSON.stringify([crypto.randomUUID()]), task.id).run();
+    await mismatch("prerequisites");
+    db.prepare("UPDATE project_tasks SET details=json_set(details,'$.dependencies',json('[]')) WHERE id=?").bind(task.id).run();
+    await assert.rejects(() => assign(async () => 999), { status: 409 });
+    await assert.rejects(() => changeOrder(db, builder, order.id, { next: "PRODUCTION", revision: order.revision }, async () => 999),
+        error => error.status === 409 && error.eligibility.blockers[0].code === "membership");
+    await assert.rejects(dispatchEligibility(db, builder, order.id), { status: 403 });
+    assert.equal((await dispatchEligibility(db, manager, order.id)).eligible, true);
+    assert.equal((await responseJson(overview())).work.items.find(row => row.id === order.id).claimable, 1);
+    const other = await convert(await project());
+    const race = await Promise.allSettled([claim(), assignProducer(db, manager,
+        { pool, order: other.id, revision: other.revision, pilot: builder.pilot })]);
+    assert.equal(race.filter(row => row.status === "fulfilled").length, 1);
+    const loser = race[0].status === "fulfilled" ? other.id : order.id;
+    const winner = loser === order.id ? other.id : order.id;
+    assert.equal((await dispatchEligibility(db, manager, winner)).blockers[0].code, "order_status");
+    const exhausted = await industrialOrderEligibility(db, manager.corporation, loser, builder.pilot);
+    assert.equal(exhausted.blockers[0].code, "capacity_exhausted");
+    assert.throws(() => db.prepare("UPDATE orders SET status='PRODUCTION',assignee=? WHERE id=?").bind(builder.pilot, loser).run(),
+        /industrial eligibility changed/);
+});
+
+test("job blueprint readiness distinguishes physical ownership, general holds, efficiency and sequential original reuse", async t => {
+    const { db, admin, project, blueprint } = await dispatchFixture(t);
+    const original = await blueprint({ kind: "original", remainingRuns: null });
+    // Plan at the original's 0 ME/TE. Register incompatible copies after snapshotting.
+    const context = await project(8);
+    const incompatible = [await blueprint({ me: 10 }), await blueprint({ te: 20 })];
+    const stock = await responseJson(admin(context.path));
+    const { tasks } = stock;
+    const snapshot = () => responseJson(admin(context.path + "/allocations"));
+    const hold = (record, task) => ({ kind: record.kind, blueprintId: record.id, quantity: 1,
+        ...(task ? { taskId: task.id } : {}), purpose: "Blueprint readiness" });
+    assert.equal(tasks.length, 2);
+    const general = await context.allocation("reserve", { items: [hold(original)] });
+    assert.ok((await snapshot()).jobs.every(job => !job.blueprintReady));
+    const dashboard = await commandApi(db, manager);
+    const projects = await responseJson(dashboard("/projects"));
+    assert.equal(projects.items.find(row => row.id === context.path.slice(1)).blueprints.uncovered, 2);
+    await context.allocation("release", { allocationId: general.allocations[0].id });
+    for (const copy of incompatible) {
+        const wrong = await context.allocation("reserve", { items: [hold(copy, tasks[0])] });
+        assert.ok((await snapshot()).jobs.every(job => !job.blueprintReady));
+        await context.allocation("release", { allocationId: wrong.allocations[0].id });
+    }
+    const first = await context.allocation("reserve", { items: [hold(original, tasks[0])] });
+    await context.allocation("reserve", { items: [hold(original, tasks[1])] }, 409);
+    let jobs = (await snapshot()).jobs;
+    assert.equal(jobs.find(job => job.id === tasks[0].sourceJob).blueprintReady, true);
+    assert.equal(jobs.find(job => job.id === tasks[1].sourceJob).blueprintReady, false);
+    await context.allocation("release", { allocationId: first.allocations[0].id });
+    await context.allocation("reserve", { items: [hold(original, tasks[1])] });
+    jobs = (await snapshot()).jobs;
+    assert.equal(jobs.find(job => job.id === tasks[1].sourceJob).blueprintReady, true);
+    const projectId = context.path.slice(1);
+    db.prepare(`INSERT INTO project_plans SELECT corporation,project_id,2,parameters,snapshot,estimate,release,author,created_at
+        FROM project_plans WHERE project_id=? AND version=1`).bind(projectId).run();
+    db.prepare("UPDATE corporate_projects SET plan_revision=2,latest_plan=2,approval=json_set(approval,'$.planRevision',2) WHERE id=?").bind(projectId).run();
+    db.prepare("UPDATE project_tasks SET plan_revision=2 WHERE project_id=?").bind(projectId).run();
+    assert.equal((await snapshot()).jobs.find(job => job.id === tasks[1].sourceJob).blueprintReady, false);
 });
 
 test("coordination keeps reactions and dependencies visible, reconciles shortages, and audits rejection and department routing", async t => {
@@ -1082,6 +1931,10 @@ test("linked receipt unblocks proposals, partial work stays outstanding, and cha
     for (const next of ["APPROVED", "PRODUCTION", "READY", "TRANSIT", "DELIVERED", "COMPLETE"]) {
         await changeOrder(db, manager, existing.id, { next, revision: revision++ });
     }
+    assert.ok((await queue()).find(row => row.task_id === dependent).blockers.some(row => row.code === "prerequisites"));
+    await recordReceipt(db, manager, existing.id, receiptInput(revision++, 106, 2));
+    assert.ok((await queue()).find(row => row.task_id === dependent).blockers.some(row => row.code === "prerequisites"));
+    await recordReceipt(db, manager, existing.id, receiptInput(revision, 106, 2));
     rows = await queue();
     assert.equal(rows.find(row => row.task_id === dependent).blockers.some(row => row.code === "prerequisites"), false);
     for (const taskId of [dependent, peer]) {
@@ -1467,7 +2320,7 @@ test("market refresh validates catalog and region before using a bounded shared 
 });
 
 test("legacy stock, existing orders, identities, blueprints and projects survive representative migration upgrades", async t => {
-    for (const startingVersion of [4, 6, 9, 12]) {
+    for (const startingVersion of [4, 6, 9, 12, 14]) {
         const db = database(t, startingVersion);
         const id = crypto.randomUUID();
         const history = JSON.stringify([{ pilot: member.pilot, name: member.name, label: "Ready for receipt", at: request.due }]);
@@ -1583,6 +2436,422 @@ test("cancelling a split order retains finished batch counts and requires replac
     assert.equal(detail.tasks[0].completedQuantity, 2);
     await context.post("/proposals", { operation: "generate", planRevision: null });
     const proposals = await responseJson(admin(context.path + "/proposals"));
-    assert.equal(proposals.items[0].facts.quantity, 2);
+    assert.equal(proposals.items[0].facts.quantity, 4);
     assert.ok(proposals.items[0].blockers.some(blocker => blocker.code === "manual_planning"));
+    const pending = await receiptDetails(db, manager, order.id, null);
+    await recordReceipt(db, manager, order.id, receiptInput(pending.revision, 101, 2));
+    await context.post("/proposals", { operation: "generate", planRevision: null });
+    assert.equal((await responseJson(admin(context.path + "/proposals"))).items[0].facts.quantity, 2);
+});
+
+function receiptInput(revision, typeId, quantity, changes = {}) {
+    return { requestId: crypto.randomUUID(), revision, classification: "credit", typeId,
+        received: quantity, accepted: quantity, reason: "Matched the physical delivery record", location: "HQ", ...changes };
+}
+
+test("prospective receipt conserves stock across split production, competing receipts, cancellation and corrections", async t => {
+    const db = await rifterFixture(t);
+    const order = await createOrder(db, member, { ...request, id: crypto.randomUUID(), item: "Rifter", quantity: 10 });
+    const get = () => receiptDetails(db, member, order.id, null);
+    const put = input => recordReceipt(db, manager, order.id, input);
+    const count = () => db.prepare("SELECT quantity FROM stock WHERE item='Rifter' AND corporation=?")
+        .bind(manager.corporation).first()?.quantity ?? 0;
+    await assert.rejects(recordReceipt(db, member, order.id, receiptInput(order.revision, 587, 1)), { status: 403 });
+    await assert.rejects(recordReceipt(db, { ...manager, corporation: 99 }, order.id, receiptInput(order.revision, 587, 1)), { status: 404 });
+    await assert.rejects(put(receiptInput(order.revision, 587, 1)), { status: 409 });
+    await changeOrder(db, manager, order.id, { next: "APPROVED", revision: order.revision });
+    db.prepare("UPDATE orders SET status='BATCHES',batches=? WHERE id=?").bind(JSON.stringify([
+        { pilot: member.pilot, name: member.name, quantity: 6, done: true },
+        { pilot: builder.pilot, name: builder.name, quantity: 4, done: false }
+    ]), order.id).run();
+    const partial = await get();
+    assert.equal(partial.produced, 6);
+    assert.equal(count(), 0);
+    await assert.rejects(put(receiptInput(partial.revision, 587, 7)), { status: 409 });
+    const first = receiptInput(partial.revision, 587, 6);
+    const attempts = await Promise.allSettled([put(first), put(receiptInput(partial.revision, 587, 6))]);
+    assert.equal(attempts.filter(result => result.status === "fulfilled").length, 1);
+    assert.equal(attempts[1].reason.status, 409);
+    assert.equal(count(), 6);
+    assert.deepEqual(await put(first), attempts[0].value);
+    await assert.rejects(put({ ...first, accepted: 5 }), { status: 409 });
+    const beforeCorrection = await get();
+    await put(receiptInput(beforeCorrection.revision, 587, 1, { classification: "correction", corrects: attempts[0].value.id }));
+    assert.equal(count(), 5);
+    const next = await get();
+    await changeOrder(db, manager, order.id, { next: "CANCELLED", revision: next.revision });
+    const cancelled = await get();
+    assert.equal(cancelled.produced, 6);
+    assert.equal(cancelled.outstanding, 5);
+    const final = await put(receiptInput(cancelled.revision, 587, 1));
+    assert.equal((await get()).produced, 6);
+    assert.equal(count(), 6);
+    const admin = await projectApi(db, manager, true);
+    const downstream = await approvedAllocProject(admin, { name: "Rifter reservation", resources: [{ typeId: 587, quantity: 1 }] });
+    const hold = await downstream.allocation("reserve", { items: [inventoryLine(587, 1)] });
+    await assert.rejects(put(receiptInput((await get()).revision, 587, 1, { classification: "correction", corrects: final.id })), { status: 409 });
+    await downstream.allocation("release", { allocationId: hold.allocations[0].id });
+    await stockLevel(db, manager, { item: "Rifter", previous: 6, quantity: 5, reason: "Confirmed stock issue" });
+    await stockLevel(db, manager, { item: "Rifter", previous: 5, quantity: 6, reason: "Separate stock intake" });
+    await assert.rejects(put(receiptInput((await get()).revision, 587, 1, { classification: "correction", corrects: final.id })), { status: 409 });
+    assert.equal((await get()).receipts.length, 3);
+    assert.equal(count(), 6);
+});
+
+test("0017 upgrade retains historical stock and permits only bounded adjustment attribution", async t => {
+    const db = await productionFixture(t, 17);
+    const orders = [];
+    for (let index = 0; index < 3; index++) {
+        const row = await createOrder(db, manager, { ...request, id: crypto.randomUUID(), item: "Assembly", quantity: 4 });
+        db.prepare("UPDATE orders SET status='COMPLETE' WHERE id=?").bind(row.id).run();
+        orders.push(row);
+    }
+    await stockLevel(db, manager, { item: "Assembly", previous: 0, quantity: 8, reason: "Verified combined delivery" });
+    db.migrate();
+    assert.equal(db.prepare("SELECT count(*) AS total FROM order_receipts").bind().first().total, 0);
+    await assert.rejects(recordReceipt(db, manager, orders[0].id, receiptInput(orders[0].revision, 101, 4)), { status: 409 });
+    const reconcile = order => recordReceipt(db, manager, order.id,
+        receiptInput(order.revision, 101, 4, { classification: "reconcile", adjustmentSequence: 1 }));
+    const results = await Promise.allSettled(orders.map(reconcile));
+    assert.equal(results.filter(result => result.status === "fulfilled").length, 2);
+    assert.equal(results[2].reason.status, 409);
+    assert.equal(db.prepare("SELECT quantity FROM stock WHERE item='Assembly'").bind().first().quantity, 8);
+    assert.equal(db.prepare("SELECT count(*) AS total FROM stock_adjustment_history").bind().first().total, 1);
+});
+
+const categoryFields = {
+    Mining: { System: "System", "Belt or moon": "Belt" },
+    Refining: { Refinery: "Yard", "Ore feedstock": "Ore", "Ore received (units)": "6" },
+    PI: { System: "System", Planet: "Planet", "Customs office": "Office", "Receiving pilot": member.name },
+    Hauling: { "Cargo volume (m³)": "20" }
+};
+
+test("all order categories distinguish creation of stock from transport and refining reconciliation", async t => {
+    const db = await productionFixture(t);
+    const count = item => db.prepare("SELECT quantity FROM stock WHERE item=?").bind(item).first()?.quantity ?? 0;
+    let stock = 0;
+    for (const kind of Object.values(orderKinds)) {
+        const order = await createOrder(db, member, { ...request, id: crypto.randomUUID(), item: "Assembly", quantity: 4,
+            plan: { kind, fields: categoryFields[kind] } });
+        let revision = order.revision;
+        const steps = ["APPROVED", ...(["PI", "Hauling"].includes(kind) ? [] : ["PRODUCTION"]), "READY", "TRANSIT", "DELIVERED", "COMPLETE"];
+        for (const next of steps) {
+            await changeOrder(db, manager, order.id, { next, revision: revision++, outcome: "Logged actual delivery" });
+            if (kind !== "Hauling" || next !== "TRANSIT") continue;
+            const input = { quantity: 2, revision, requestId: crypto.randomUUID() };
+            await assert.rejects(reportPartialDelivery(db, member, order.id, input), { status: 403 });
+            const delivery = await reportPartialDelivery(db, manager, order.id, input);
+            assert.deepEqual(await reportPartialDelivery(db, manager, order.id, input), delivery);
+            const partial = await receiptDetails(db, member, order.id, null);
+            assert.equal(partial.delivered, 2);
+            assert.equal(partial.inTransit, 2);
+            await recordReceipt(db, manager, order.id, receiptInput(delivery.revision, 101, 2, { classification: "custody" }));
+            revision = delivery.revision + 1;
+        }
+        assert.equal(count("Assembly"), stock);
+        const report = await receiptDetails(db, manager, order.id, null);
+        assert.equal(report.fulfilled, kind === "Hauling" ? 2 : 0);
+        if (kind === "Hauling" || kind === "Refining") {
+            await assert.rejects(recordReceipt(db, manager, order.id, receiptInput(revision, 101, 4)), { status: 409 });
+            if (kind === "Hauling") {
+                await recordReceipt(db, manager, order.id, receiptInput(revision, 101, 2, { classification: "custody" }));
+                assert.equal((await receiptDetails(db, manager, order.id, null)).fulfilled, 4);
+            } else {
+                await stockLevel(db, manager, { item: "Mineral", previous: 0, quantity: 2, reason: "Logged refining yields" });
+                const adjustment = db.prepare("SELECT sequence FROM stock_adjustment_history WHERE item='Mineral'").bind().first().sequence;
+                await recordReceipt(db, manager, order.id, receiptInput(revision, 106, 2, { classification: "reconcile", adjustmentSequence: adjustment }));
+                assert.equal(count("Mineral"), 2);
+            }
+        } else {
+            await recordReceipt(db, manager, order.id, receiptInput(revision, 101, 4));
+            stock += 4;
+        }
+        assert.equal(count("Assembly"), stock);
+    }
+});
+
+test("pinned SDE Rifter custody supplies the approved Wolf job without double allocation or settlement", async t => {
+    const db = await rifterFixture(t, true, process.env.WINTERCORE_TEST_IMPORTED_SDE);
+    const admin = await projectApi(db, manager, true);
+    const facility = await saveFacility(db, manager, facilityInput);
+    const pool = "Rifter and Wolf assembly";
+    const skills = { Industry: 5, "Advanced Small Ship Construction": 1, "Minmatar Starship Engineering": 1, "Mechanical Engineering": 1 };
+    await createPool(db, manager, { name: pool, requirements: skills });
+    await availableProducer(db, builder, skills);
+    const startProject = async (typeId, quantity, name, overrides = []) => {
+        const context = await approvedAllocProject(admin, { name, due: request.due,
+            plan: { typeId, quantity, overrides, advanced: { facilityIds: { manufacturing: facility.id }, pools: { manufacturing: pool } } } },
+        post => post("/tasks/import", {}), true, "250");
+        const detail = await responseJson(admin(context.path));
+        const task = detail.tasks.find(row => row.typeId === typeId);
+        const job = detail.plan.snapshot.jobs.find(row => row.id === task.sourceJob);
+        return { ...context, task, job };
+    };
+    const prepare = async (context, blueprintType, alreadyStocked = []) => {
+        const copy = await saveBlueprint(db, manager, { ...blueprintRecord, typeId: blueprintType, remainingRuns: context.job.runs, me: 0, te: 0 });
+        for (const material of context.job.materials.filter(row => !alreadyStocked.includes(row.typeId))) {
+            await stockLevel(db, manager, { item: material.name, previous: 0, quantity: material.quantity });
+        }
+        const holdings = await context.allocation("reserve", { items: [
+            ...context.job.materials.map(row => ({ ...inventoryLine(row.typeId, row.quantity), taskId: context.task.id })),
+            { kind: "copy", blueprintId: copy.id, quantity: context.job.runs, taskId: context.task.id, purpose: "Approved blueprint runs" }
+        ] });
+        await context.post("/proposals", { operation: "generate", planRevision: 1 });
+        const proposal = async () => (await responseJson(admin(context.path + "/proposals"))).items.find(row => row.task_id === context.task.id);
+        const draft = await proposal();
+        assert.equal(draft.readiness, "ready_for_review", JSON.stringify(draft.blockers));
+        await context.post("/proposals/" + draft.id, { operation: "approve", proposalRevision: draft.revision, budgetReason: "Approved expenditure" });
+        const approved = await proposal();
+        const converted = await context.post("/proposals/" + draft.id, { operation: "convert", proposalRevision: approved.revision, budgetReason: "Approved expenditure" });
+        const id = converted.orderId;
+        const order = () => db.prepare("SELECT revision,status FROM orders WHERE corporation=? AND id=?").bind(manager.corporation,id).first();
+        const change = (next, actor = manager) => changeOrder(db, actor, id, { next, revision: order().revision });
+        const assign = quantity => assignProducer(db, manager, { pool, order: id, pilot: builder.pilot, quantity, revision: order().revision });
+        const receipt = (typeId, quantity) => receiptInput(order().revision,typeId,quantity);
+        await change("APPROVED");
+        return { id, order, change, assign, receipt, copy, holdings };
+    };
+    const count = item => db.prepare("SELECT quantity FROM stock WHERE corporation=? AND item=?").bind(manager.corporation,item).first()?.quantity ?? 0;
+    const consumedRuns = copy => db.prepare("SELECT consumed_runs FROM corporate_blueprints WHERE corporation=? AND id=?")
+        .bind(manager.corporation,copy.id).first().consumed_runs;
+    const record = (order, input) => recordReceipt(db, manager, order.id, input);
+    const complete = async (context, reference, expected = 200) => {
+        const detail = await responseJson(admin(context.path));
+        return responseJson(admin(context.path + "/status", { revision: detail.revision, status: "completed",
+            completion: { method: "stock", reference } }), expected);
+    };
+    const rifter = await startProject(587, 2, "Approved Rifter production");
+    const upstream = await prepare(rifter, 691);
+    await upstream.assign(1);
+    await upstream.change("finish-0", builder);
+    assert.equal((await receiptDetails(db, member, upstream.id, null)).produced, 1);
+    const first = upstream.receipt(587, 1);
+    const firstResult = await record(upstream, first);
+    assert.equal(count("Rifter"), 1);
+    assert.deepEqual(await record(upstream, first), firstResult);
+    assert.equal(count("Rifter"), 1);
+    await upstream.assign(1);
+    await upstream.change("finish-1", builder);
+    for (const next of ["TRANSIT", "DELIVERED", "COMPLETE"]) await upstream.change(next);
+    await complete(rifter, "Verified inventory", 409);
+    assert.equal(consumedRuns(upstream.copy), 2);
+    for (const material of rifter.job.materials) assert.equal(count(material.name), 0);
+    await record(upstream, upstream.receipt(587, 1));
+    assert.equal(count("Rifter"), 2);
+    assert.equal(consumedRuns(upstream.copy), 2);
+    await complete(rifter, "Verified both Rifter receipts in stock");
+
+    // The scenario supplies other Wolf components from stock so it can exercise the Rifter custody dependency.
+    const wolfComponents = db.prepare(`SELECT e.type_id AS typeId FROM sde_catalog c JOIN sde_blueprint_entries e
+        ON e.snapshot=c.snapshot WHERE c.id=1 AND e.blueprint_type_id=11372 AND e.activity='manufacturing'
+        AND e.kind='materials' ORDER BY e.position`).bind().all().results;
+    const wolf = await startProject(11371, 1, "Approved Wolf production",
+        wolfComponents.map(({ typeId }) => ({ typeId, strategy: "inventory" })));
+    assert.equal(wolf.job.materials.find(line => line.typeId === 587).quantity, 1);
+    const downstream = await prepare(wolf, 11372, [587]);
+    const competitor = await approvedAllocProject(admin, { name: "Competing Rifter allocation", resources: [{ typeId: 587, quantity: 2 }] });
+    await competitor.allocation("reserve", { items: [inventoryLine(587, 2)] }, 409);
+    const balance = db.prepare("SELECT available,order_reserved FROM stock_balance WHERE corporation=? AND item='Rifter'")
+        .bind(manager.corporation).first();
+    assert.deepEqual({ ...balance }, { available: 1, order_reserved: 1 });
+    await downstream.assign();
+    for (const next of ["READY", "TRANSIT", "DELIVERED", "COMPLETE"]) await downstream.change(next);
+    assert.equal(count("Rifter"), 1);
+    assert.equal(count("Wolf"), 0);
+    assert.equal(consumedRuns(downstream.copy), 1);
+    await accountOrder(db, manager, downstream.id, { operation: "actual", revision: downstream.order().revision,
+        costs: { Installation: "7.89" }, requestId: crypto.randomUUID() });
+    const before = await responseJson(admin(wolf.path));
+    assert.equal(before.financial.actualRecorded, "7.89");
+    assert.equal(before.financial.openConverted, "0.00");
+    assert.equal(before.progress.overall.percent, 0);
+    await complete(wolf, "Verified Wolf custody", 409);
+    await record(downstream, downstream.receipt(11371, 1));
+    assert.equal(count("Wolf"), 1);
+    assert.equal(consumedRuns(downstream.copy), 1);
+    await complete(wolf, "Verified Wolf custody");
+    const after = await responseJson(admin(wolf.path));
+    assert.equal(after.progress.overall.percent, 100);
+    assert.equal(after.completion.outcome, "fulfilled");
+    assert.equal(after.financial.actualRecorded, "7.89");
+});
+
+test("approved reaction co-products and resolved discrepancies control project fulfillment", async t => {
+    const db = await productionFixture(t);
+    const admin = await projectApi(db, manager, true);
+    const yard = await saveFacility(db, manager, facilityInput);
+    const pool = "Reaction operation";
+    await createPool(db, manager, { name: pool, requirements: { Industry: 3, Reactions: 5 } });
+    await availableProducer(db, builder, { Industry: 3, Reactions: 5 });
+    const original = await saveBlueprint(db, manager, { ...blueprintRecord, typeId: 204, kind: "original", remainingRuns: null, me: 0, te: 0 });
+    const context = await approvedAllocProject(admin, { name: "Co-product custody", due: request.due,
+        plan: { typeId: 104, quantity: 5, advanced: { facilityIds: { reaction: yard.id }, pools: { reaction: pool } } } },
+    post => post("/tasks/import", {}), true, "500");
+    const detail = await responseJson(admin(context.path));
+    const task = detail.tasks[0];
+    const job = detail.plan.snapshot.jobs[0];
+    for (const material of job.materials) await stockLevel(db, manager, { item: material.name, previous: 0, quantity: material.quantity });
+    await context.allocation("reserve", { items: [...job.materials.map(row => ({ ...inventoryLine(row.typeId,row.quantity), taskId: task.id })),
+        { kind: "original", blueprintId: original.id, quantity: 1, taskId: task.id, purpose: "Reaction formula capacity" }] });
+    await context.post("/proposals", { operation: "generate", planRevision: 1 });
+    const proposal = async () => (await responseJson(admin(context.path + "/proposals"))).items.find(row => row.task_id === task.id);
+    const candidate = await proposal();
+    const suffix = "/proposals/" + candidate.id;
+    await context.post(suffix, { operation: "edit", proposalRevision: candidate.revision, pool });
+    const edited = await proposal();
+    assert.equal(edited.readiness, "ready_for_review", JSON.stringify({ blockers: edited.blockers, skills: job.requiredSkills }));
+    await context.post(suffix, { operation: "approve", proposalRevision: edited.revision, budgetReason: "Authorized reaction" });
+    const { orderId } = await context.post(suffix, { operation: "convert", proposalRevision: (await proposal()).revision, budgetReason: "Authorized reaction" });
+    const get = () => receiptDetails(db, manager, orderId, null);
+    const change = async next => changeOrder(db, manager, orderId, { next, revision: (await get()).revision });
+    await change("APPROVED");
+    await assignProducer(db, manager, { pool, order: orderId, pilot: builder.pilot, revision: (await get()).revision });
+    for (const next of ["READY", "TRANSIT", "DELIVERED", "COMPLETE"]) await change(next);
+    const put = async (typeId, quantity, input) => recordReceipt(db, manager, orderId, receiptInput((await get()).revision, typeId, quantity, input));
+    const primary = await put(104, 5, { accepted: 4 });
+    await assert.rejects(put(104, 1), { status: 409 });
+    assert.equal((await get()).disputed, 1);
+    assert.deepEqual((await get()).discrepancies, { rejected: 1 });
+    await put(104, 0, { classification: "resolution", corrects: primary.id, reason: "Rejected unit returned to the producer" });
+    assert.equal((await get()).disputed, 0);
+    await put(104, 1);
+    assert.equal((await responseJson(admin(context.path))).tasks[0].progressStatus, "awaiting_receipt");
+    await assert.rejects(put(108, 4), { status: 409 });
+    const disputed = await put(108, 1, { classification: "dispute", discrepancy: "excess", reason: "Unexpected product held for review" });
+    assert.deepEqual((await get()).discrepancies, { excess: 1 });
+    await put(108, 3);
+    assert.equal((await responseJson(admin(context.path))).tasks[0].progressStatus, "awaiting_receipt");
+    await put(108, 0, { classification: "resolution", corrects: disputed.id, reason: "Excess output returned without credit" });
+    assert.equal((await responseJson(admin(context.path))).tasks[0].status, "completed");
+    assert.equal(db.prepare("SELECT quantity FROM stock WHERE item=?").bind(job.outputs.find(row => row.typeId === 108).name).first().quantity, 3);
+});
+
+test("manual categories generate proposals and production proposals require approved jobs to convert", async t => {
+    const db = await productionFixture(t);
+    const admin = await projectApi(db, manager, true);
+    const context = await approvedAllocProject(admin, { name: "All manual categories", due: request.due }, async post => {
+        for (const category of Object.keys(orderKinds)) {
+            await post("/tasks", { category, typeId: 101, title: category, quantity: 4, estimate: "2.00", due: request.due }, 201);
+        }
+    }, true, "80");
+    await context.post("/proposals", { operation: "generate", planRevision: null });
+    const initial = await responseJson(admin(context.path + "/proposals"));
+    assert.equal(initial.items.length, 7);
+    const convertedOrders = [];
+    for (const row of initial.items) {
+        const kind = orderKinds[row.kind];
+        const suffix = "/proposals/" + row.id;
+        const post = async (input, expected) => {
+            const current = await responseJson(admin(context.path));
+            return responseJson(admin(context.path + suffix, { ...input, revision: current.revision }), expected);
+        };
+        await post({ operation: "edit", proposalRevision: row.revision, pickup: "Yard", destination: "HQ",
+            fields: categoryFields[kind] ?? {} });
+        const edited = await responseJson(admin(context.path + suffix));
+        if (["Manufacturing", "Reaction"].includes(kind)) {
+            assert.equal(edited.readiness, "blocked");
+            assert.ok(edited.blockers.some(blocker => blocker.code === "manual_planning"));
+            await post({ operation: "approve", proposalRevision: edited.revision }, 409);
+            continue;
+        }
+        assert.equal(edited.readiness, "ready_for_review");
+        await post({ operation: "approve", proposalRevision: edited.revision, budgetReason: "Reviewed all category commitments" });
+        const approved = await responseJson(admin(context.path + suffix));
+        const converted = await post({ operation: "convert", proposalRevision: approved.revision, budgetReason: "Authorized this manual order" });
+        const order = (await board(db, manager)).orders.find(order => order.id === converted.orderId);
+        assert.equal(order.plan.kind,kind);
+        assert.deepEqual(order.plan.fields,categoryFields[kind] ?? {});
+        convertedOrders.push(order);
+    }
+    for (const order of convertedOrders) {
+        const cancelled = await changeOrder(db, manager, order.id, { next: "CANCELLED", revision: order.revision });
+        assert.equal(cancelled.status,"CANCELLED");
+        assert.equal((await receiptDetails(db,manager,order.id,null)).accepted,0);
+    }
+});
+
+test("bounded board pages and replay conserve active membership during concurrent mutations", async t => {
+    const db = database(t, 18);
+    const first = await createOrder(db, manager, { ...request, id: "00000000-0000-4000-8000-000000000010" });
+    const insert = db.prepare(`INSERT INTO orders(corporation,id,item,quantity,pickup,destination,due,notes,requester,requestedBy,status,history)
+        VALUES(?,?,?,1,'HQ','Yard',?,'',?,'Member',?,'[]')`);
+    for (let n = 11; n < 91; n++) {
+        insert.bind(member.corporation, "00000000-0000-4000-8000-" + String(n).padStart(12,"0"), "Order "+n, request.due, member.pilot,"REQUESTED").run();
+    }
+    db.migrate();
+    const { synchronizedBoard } = await import("../src/board-sync.js");
+    const get = (params = {}, viewer = member) => synchronizedBoard(db, viewer, new URLSearchParams(params));
+    const page = await get();
+    assert.equal(page.orders.length,40);
+    assert.ok(page.orders.every(order => !("history" in order) && !("actual" in order)));
+    const inserted = await createOrder(db, manager, { ...request, id: "00000000-0000-4000-8000-000000000005" });
+    await changeOrder(db, manager, first.id, { revision: first.revision, next: "CANCELLED" });
+    const second = await get({cursor:page.next});
+    assert.equal(second.orders.length,40);
+    assert.ok(second.orders.every(order => !page.orders.some(previous => previous.id === order.id)));
+    const params = {mode:"delta", cursor:page.cursor};
+    const delta = await get(params);
+    assert.deepEqual(await get(params), delta);
+    assert.equal(delta.changes.find(row => row.id === first.id).order,null);
+    assert.equal(delta.changes.find(row => row.id === inserted.id).order.status,"REQUESTED");
+    await assert.rejects(get(params,{...member,corporation:9}),{status:403});
+    assert.equal((await get(params,{...member,manager:true})).reset,true);
+    await assert.rejects(get({mode:"delta",cursor:"!"}),{status:400});
+    assert.deepEqual((await get({mode:"history"})).orders.map(order => order.id),[first.id]);
+    db.prepare(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<2050)
+        INSERT INTO orders(corporation,id,item,quantity,pickup,destination,due,notes,requester,requestedBy,status,history)
+        SELECT ?,printf('00000000-0000-4000-9000-%012d',n),'Old order',1,'HQ','Yard',?,'',?,'Member','COMPLETE','[]' FROM seq`)
+        .bind(member.corporation,request.due,member.pilot).run();
+    assert.equal((await get(params)).reset,true);
+    assert.equal(db.prepare("SELECT count(*) AS count FROM board_sync_changes").bind().first().count,2048);
+    assert.equal((await get({mode:"history"})).orders.length,40);
+});
+
+test("board details bound activity and recheck financial authorization without an order change", async t => {
+    const db = database(t);
+    const { synchronizedBoard, synchronizedOrder } = await import("../src/board-sync.js");
+    const row = await createOrder(db, manager, { ...request, plan: { kind: "Manufacturing", estimate: { Materials: "12.50" } } });
+    const events = Array.from({length:115},(_, n) => ({ at:request.due,name:manager.name,label:"Entry "+n }));
+    db.prepare("UPDATE orders SET history=? WHERE id=?").bind(JSON.stringify(events),row.id).run();
+    const recent = await synchronizedOrder(db, manager,row.id,new URLSearchParams());
+    assert.equal(recent.order.history.length,50);
+    assert.equal(recent.before,65);
+    const earlier = await synchronizedOrder(db, manager,row.id,new URLSearchParams({before:recent.before}));
+    assert.equal(earlier.order.history[0].label,"Entry 15");
+    assert.equal(earlier.order.history.at(-1).label,"Entry 64");
+    const limited = await synchronizedOrder(db, member,row.id,new URLSearchParams());
+    assert.equal(limited.order.plan.estimate,null);
+    assert.equal(limited.order.canViewFinances,false);
+    const boardPage = await synchronizedBoard(db, manager,new URLSearchParams());
+    assert.equal(boardPage.orders[0].plan.estimate,undefined);
+    await assert.rejects(synchronizedOrder(db,{...manager,corporation:9},row.id,new URLSearchParams()),{status:404});
+});
+
+test("receipt revisions enter the board feed while project manager changes are checked on detail reads", async t => {
+    const db = await rifterFixture(t);
+    const { synchronizedBoard, synchronizedOrder } = await import("../src/board-sync.js");
+    const admin = await projectApi(db,manager,true);
+    const existing = await createOrder(db,manager,{...request,id:crypto.randomUUID(),item:"Rifter",quantity:1,
+        plan:{kind:"Manufacturing",estimate:{Materials:"300"}}});
+    let taskId;
+    const project = await approvedAllocProject(admin,{name:"Scoped details"}, async post => {
+        taskId=(await post("/tasks",{title:"Build",typeId:587,category:"manufacturing",quantity:1},201)).taskId;
+    });
+    await project.post("/tasks/"+taskId,{operation:"link_order",orderId:existing.id});
+    const read = () => synchronizedOrder(db,member,existing.id,new URLSearchParams());
+    assert.equal((await read()).order.plan.estimate,null);
+    db.prepare("UPDATE corporate_projects SET manager=? WHERE id=?").bind(member.pilot,project.path.slice(1)).run();
+    const granted = await read();
+    assert.equal(granted.order.plan.estimate.Materials,"300");
+    db.prepare("UPDATE corporate_projects SET manager=? WHERE id=?").bind(manager.pilot,project.path.slice(1)).run();
+    assert.equal((await read()).order.plan.estimate,null);
+    assert.equal((await read()).order.revision,granted.order.revision);
+    let current = existing;
+    for (const next of ["APPROVED","PRODUCTION","READY"]) current=await changeOrder(db,manager,current.id,{revision:current.revision,next});
+    const baseline = await synchronizedBoard(db, member,new URLSearchParams());
+    await recordReceipt(db,manager,current.id,receiptInput(current.revision,587,1));
+    const delta = await synchronizedBoard(db,member,new URLSearchParams({mode:"delta",cursor:baseline.cursor}));
+    assert.equal(delta.changes[0].order.revision,current.revision+1);
+    assert.equal(delta.changes[0].order.history,undefined);
+    assert.match((await read()).order.history.at(-1).label,/receipt/i);
 });

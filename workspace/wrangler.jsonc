@@ -3,6 +3,7 @@
   "name": "evenwmin-workspace",
   "main": "src/worker.js",
   "compatibility_date": "2026-06-01",
+  "compatibility_flags": ["fetch_redirect_error"],
   "workers_dev": false,
   "routes": [
     { "pattern": "nwmin.normalplugins.com", "custom_domain": true }

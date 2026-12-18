@@ -1,6 +1,8 @@
 const el = id => document.getElementById(id);
 let data;
 let busy = false;
+let dispatch;
+let dispatchRequest = 0;
 
 function skillText(skills, separator = "\n") {
     return Object.entries(skills).sort(([a], [b]) => a.localeCompare(b)).map(([name, level]) => name + " " + level).join(separator);
@@ -59,14 +61,26 @@ function skillComparison(profile, pool) {
     }).join(", ");
 }
 
-function selectOrder() {
+async function selectOrder() {
     const order=selectedOrder();
+    const request = ++dispatchRequest;
+    dispatch = null;
     if (order?.plan.pool) el("pool").value=order.plan.pool;
     el("pool").disabled=Boolean(order?.plan.pool);
     const remaining=order ? order.quantity-order.batches.reduce((n,b)=>n+b.quantity,0) : 0;
     el("batchQuantity").value=el("batchQuantity").max=remaining;
     el("batchQuantity").readOnly=Boolean(order?.plan.kind && order.plan.kind!=="Manufacturing");
     selectProducer();
+    if (order?.industrial) {
+        try {
+            const result = await api("/eligibility/" + order.id);
+            if (request !== dispatchRequest) return;
+            dispatch = result;
+            selectProducer();
+        } catch (error) {
+            if (request === dispatchRequest) el("readiness").replaceChildren(paragraph(error.message));
+        }
+    }
 }
 
 function selectProducer() {
@@ -75,17 +89,21 @@ function selectProducer() {
     const now=new Date().toISOString();
     const base=el("filterBase").value.trim().toLowerCase();
     const minimum=Number(el("freeSlots").value);
+    const decisions = new Map((dispatch?.producers ?? []).map(result => [result.pilot, result]));
     const available = p => (!base || p.base.toLowerCase().includes(base)) &&
         (p.slots===null || (p.slots>p.jobs && p.untilUtc>now)) &&
         (!minimum || (p.slots!==null && p.slots-p.jobs>=minimum)) &&
         (!el("throughDue").checked || (order && p.untilUtc>=order.due));
-    el("readiness").replaceChildren(...(pool ? data.profiles.map(p=>{
+    el("readiness").replaceChildren(...(order?.industrial && !dispatch ? [paragraph("Checking industrial eligibility…")] :
+        dispatch?.blockers?.length ? dispatch.blockers.map(blocker => paragraph(blocker.message)) : pool ? data.profiles.map(p=>{
         const qualified = data.matches.some(match => match.pilot === p.pilot && match.pool === pool.name);
+        const decision = decisions.get(p.pilot);
         const capacity=p.slots===null ? "Availability unspecified" : p.untilUtc<=now ? "Availability expired" :
             Math.max(0,p.slots-p.jobs)+" free slots · "+p.base+" through "+p.untilUtc.slice(0,16)+" UTC";
-        return paragraph([p.name, qualified ? "Qualified" : "Requirements outstanding", capacity, skillComparison(p, pool)].join(" · "));
+        return paragraph([p.name, decision?.blockers[0]?.message ?? (qualified ? "Qualified" : "Requirements outstanding"), capacity, skillComparison(p, pool)].join(" · "));
     }) : []));
-    options("producer", candidates(el("pool").value).filter(available).map(p => [p.name + " · active jobs: " + p.jobs, p.pilot]),
+    options("producer", candidates(el("pool").value).filter(p => available(p) && (!order?.industrial || decisions.get(p.pilot)?.eligible))
+        .map(p => [p.name + " · active jobs: " + p.jobs, p.pilot]),
         "No eligible producers");
     el("assign").disabled = !order || !el("producer").value || Number(el("batchQuantity").max)<1;
 }

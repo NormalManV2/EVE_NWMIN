@@ -2,6 +2,9 @@ import { Problem } from "./http.js";
 import { advancedProduction } from "./advanced-production.js";
 import { calculateProduction } from "./production-planner.js";
 import { productionData } from "./production-data.js";
+import { projectBudgetBasis, recordedISK } from "./project-report.js";
+import { orderBudgetFence } from "./project-budget.js";
+import { formatDecimal } from "./industrial-math.js";
 import { activityStatement, actualStatus, categories, checkRevision, closed, commit, date, editOnly, guard, itemNames, key,
     managerOnly, money, pilots, planning, priorities, select, taskCategories, tasksFor, text, uuid, whole } from "./project-store.js";
 
@@ -131,6 +134,11 @@ export async function transitionProject(db, project, member, input) {
     const reason = text(input.reason ?? "", "a transition note", 2000);
     const changes = { status };
     let approval = project.approval;
+    let completion;
+    let budgetDecision;
+    let evidenceGuard = "";
+    const evidenceArgs = [];
+    let custodyGuard = "";
     if (["pending_approval", "active"].includes(status)) {
         const tasks = await tasksFor(db, project.corporation, [project.id]);
         if (tasks.some(task => task.planRevision !== null && (task.reviewedPlanRevision ?? task.planRevision) !== project.plan_revision &&
@@ -141,6 +149,16 @@ export async function transitionProject(db, project, member, input) {
     if (status === "approved") {
         const budget = money(input.approvedBudget, "approved budget");
         if (budget === null || input.planRevision !== project.plan_revision) throw new Problem(400, "Approve an explicit budget and the current plan revision.");
+        const { finances, orders } = await projectBudgetBasis(db, project);
+        const committed = recordedISK(finances.actualRecorded) + recordedISK(finances.openConverted) + recordedISK(finances.approvedUnconverted);
+        if (committed > recordedISK(budget) && !reason) {
+            throw new Problem(409, "Record a budget review reason for approving a budget below existing commitments and actual expenditure.");
+        }
+        budgetDecision = { budget, priorBudget: approval?.budget ?? null, actual: finances.actualRecorded,
+            approvedUnconverted: finances.approvedUnconverted, openConverted: finances.openConverted, committed: formatDecimal(committed),
+            savedForecast: finances.revisedEstimate, reason };
+        evidenceGuard = orderBudgetFence;
+        evidenceArgs.push(JSON.stringify(orders));
         approval = { approvedBy: member.pilot, name: member.name, at: new Date().toISOString(), planRevision: project.plan_revision, budget };
         changes.approval = JSON.stringify(approval);
     }
@@ -148,10 +166,49 @@ export async function transitionProject(db, project, member, input) {
     if (status === "planning") changes.approval = null;
     if (status === "completed") {
         const tasks = await tasksFor(db, project.corporation, [project.id]);
-        if (tasks.some(task => !["completed", "cancelled"].includes(actualStatus(task)))) throw new Problem(409, "Complete or cancel all project tasks first.");
+        const waiver = input.completion?.method === "waiver";
+        if (tasks.some(task => !["completed", "cancelled", "awaiting_receipt"].includes(actualStatus(task)))) {
+            throw new Problem(409, "Complete or cancel all project tasks first.");
+        }
+        if (!waiver && tasks.some(task => task.order && !task.order.custody.complete)) {
+            throw new Problem(409, "Resolve outstanding output custody or record an approved completion exception.");
+        }
+        if (!waiver) custodyGuard = `AND NOT EXISTS (
+            SELECT 1 FROM project_tasks t JOIN order_fulfillment f ON f.corporation=t.corporation AND f.id=t.order_id
+            WHERE t.corporation=corporate_projects.corporation AND t.project_id=corporate_projects.id AND NOT f.fulfilled_order)`;
+        if (waiver && project.plan_revision === null) completion = { method: "waiver", outcome: "with_exceptions",
+            reference: text(input.completion.reference, "the approved completion exception reference", 2000, true) };
+        if (project.plan_revision !== null) {
+            if (!approval || approval.planRevision !== project.plan_revision) throw new Problem(409, "Approve the selected production plan.");
+            const { snapshot: { target } } = await readPlan(db, project, project.plan_revision);
+            if (!["stock", "waiver"].includes(input.completion?.method)) {
+                throw new Problem(409, "Confirm the approved target in available stock or record an explicit exception.");
+            }
+            const method = input.completion.method;
+            completion = { method, typeId: target.typeId, quantity: target.quantity,
+                outcome: method === "waiver" ? "with_exceptions" : "fulfilled",
+                reference: text(input.completion.reference, "the stock verification or approved exception reference", 2000, true) };
+            if (method === "stock") {
+                evidenceGuard = `AND EXISTS (SELECT 1 FROM sde_catalog c JOIN sde_types t ON t.snapshot=c.snapshot
+                    JOIN stock_balance s ON s.corporation=corporate_projects.corporation AND lower(trim(s.item))=t.name_key
+                    WHERE c.id=1 AND t.type_id=? AND s.available>=?
+                    AND (SELECT count(*) FROM sde_types n WHERE n.snapshot=c.snapshot AND n.name_key=t.name_key)=1
+                    AND (SELECT count(*) FROM stock b WHERE b.corporation=s.corporation AND lower(trim(b.item))=t.name_key)=1)`;
+                evidenceArgs.push(target.typeId, target.quantity);
+            }
+        }
     }
+    const settlementGuard = ["completed", "cancelled"].includes(status) ? `AND NOT EXISTS (
+        SELECT 1 FROM resource_allocations a JOIN project_tasks t ON t.corporation=a.corporation AND t.project_id=a.project_id
+            AND (t.id=a.task_id OR (a.task_id IS NULL AND t.source_job=a.job_id AND t.plan_revision=a.plan_revision))
+        WHERE a.corporation=corporate_projects.corporation AND a.project_id=corporate_projects.id AND a.status='reserved'
+        AND a.order_id IS NULL AND t.order_id IS NULL AND (t.fulfilled>0 OR t.status IN ('in_progress','completed')))` : "";
+    const closeOrderGuard = status === "completed" || (status === "cancelled" && project.plan_revision !== null) ? `AND NOT EXISTS (
+        SELECT 1 FROM project_tasks t JOIN orders o ON o.corporation=t.corporation AND o.id=t.order_id
+        WHERE t.corporation=corporate_projects.corporation AND t.project_id=corporate_projects.id AND o.status NOT IN ('COMPLETE','CANCELLED'))` : "";
     return commit(db, project, member, "status_changed", { from: project.status, to: status, reason,
-        ...(approval ? { approval } : {}) }, changes);
+        ...(approval ? { approval } : {}), ...(completion ? { completion } : {}), ...(budgetDecision ? { budgetDecision } : {}) }, changes, undefined,
+    `${settlementGuard} ${closeOrderGuard} ${custodyGuard} ${evidenceGuard}`, evidenceArgs);
 }
 
 export async function recalculateProject(db, project, member, input) {

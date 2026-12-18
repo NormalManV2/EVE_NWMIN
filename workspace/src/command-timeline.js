@@ -57,7 +57,8 @@ export async function activity(db, member, params) {
             CASE WHEN a.kind='status_changed' THEN 'project_'||(a.data->>'to') ELSE a.kind END AS action,a.actor_name AS actor
             FROM project_activity a JOIN corporate_projects p ON p.corporation=a.corporation AND p.id=a.project_id
             WHERE a.corporation=? AND a.occurred_at<=? AND a.kind NOT GLOB 'allocation_*'
-                AND (? OR a.kind NOT IN ('expense_recorded','expense_voided','task_cost_recorded'))`, [corp, cursor.at, Number(member.manager)]],
+                AND (? OR p.manager=? OR a.kind NOT IN ('expense_recorded','expense_voided','task_cost_recorded'))`,
+            [corp, cursor.at, Number(member.manager), member.pilot]],
         allocation: [`SELECT h.at,'allocation' AS source,printf('%016d',h.sequence) AS id,h.project_id AS projectId,
             h.resulting->>'taskId' AS taskId,h.resulting->>'orderId' AS orderId,
             coalesce(a.stock_name,t.name,'Type '||a.type_id) AS title,h.action,CASE WHEN ? THEN h.actor_name END AS actor

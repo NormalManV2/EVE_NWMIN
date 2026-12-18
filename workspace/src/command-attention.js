@@ -12,7 +12,10 @@ const labels = {
     facility_gap: ["warning", "No operational facility matches the saved job", "Production plan"],
     producer_gap: ["warning", "No reported producer slots available", "Producers"],
     budget: ["critical", "Project budget at risk", "Budget and costs"],
-    stock_receipt: ["review", "Verify stock receipt for completed production", "Stock"]
+    stock_receipt: ["review", "Downstream material is still unavailable", "Stock"],
+    custody_pending: ["review", "Output awaiting custody confirmation", "Orders"],
+    custody_partial: ["warning", "Partially received output", "Orders"],
+    custody_disputed: ["warning", "Output discrepancy recorded", "Orders"]
 };
 const ranks = { critical: 0, warning: 1, review: 2 };
 
@@ -35,8 +38,8 @@ export async function attention(db, member, now, financialSummary) {
             AND coalesce(o.status,t.status) NOT IN ('COMPLETE','completed','CANCELLED','cancelled')
             AND EXISTS (SELECT 1 FROM json_each(t.details,'$.dependencies') dep
                 LEFT JOIN project_tasks r ON r.corporation=t.corporation AND r.project_id=t.project_id AND r.id=dep.value
-                LEFT JOIN orders linked ON linked.corporation=r.corporation AND linked.id=r.order_id
-                WHERE coalesce(linked.status,r.status,'missing') NOT IN ('COMPLETE','completed'))
+                LEFT JOIN order_fulfillment linked ON linked.corporation=r.corporation AND linked.id=r.order_id
+                WHERE CASE WHEN linked.id IS NULL THEN coalesce(r.status,'missing')<>'completed' ELSE NOT linked.fulfilled_order END)
             ORDER BY due IS NULL,due,projectId,taskId LIMIT 36`, corp),
         query(`${portfolioMaterials}
             SELECT CASE WHEN resolved THEN 'material_shortage' ELSE 'unresolved_stock' END AS code,typeId,
@@ -63,6 +66,15 @@ export async function attention(db, member, now, financialSummary) {
         query(`SELECT 'manual' AS code,project_id AS projectId,task_id AS taskId,id AS proposalId,item AS subject,due,
             CASE WHEN ? THEN manual END AS detail FROM command_proposals WHERE corporation=? AND manual IS NOT NULL
             ORDER BY due IS NULL,due,projectId,proposalId LIMIT 36`, Number(member.manager), corp),
+        query(`SELECT CASE WHEN f.disputed>0 THEN 'custody_disputed'
+                WHEN f.received>0 THEN 'custody_partial' ELSE 'custody_pending' END AS code,
+                o.id AS orderId,o.project_id AS projectId,o.task_id AS taskId,o.item AS subject,
+                CASE WHEN o.project_status IN ('active','on_hold') AND NOT f.fulfilled_order AND o.status='COMPLETE'
+                    THEN 'This project has a closed order with outstanding custody evidence.' END AS detail
+            FROM order_custody_context o JOIN order_fulfillment f ON f.corporation=o.corporation AND f.id=o.id
+            WHERE o.corporation=? AND (f.disputed>0
+                OR (NOT f.custody_confirmed AND (f.received>0 OR o.physical_stage IN ('READY','TRANSIT','DELIVERED','COMPLETE'))))
+            ORDER BY f.disputed DESC,f.received DESC,o.id LIMIT 36`, corp),
         query(`${materialDemand} SELECT 'stock_receipt' AS code,r.project_id AS projectId,r.type_id AS typeId,r.name AS subject
             FROM material_demand r WHERE r.resolved AND r.uncommitted>0
             AND r.uncommitted>coalesce((SELECT sum(s.available) FROM stock_balance s WHERE s.corporation=r.corporation
@@ -93,7 +105,7 @@ export async function attention(db, member, now, financialSummary) {
         const [severity, title, view] = labels[row.code];
         const id = [row.code, row.projectId, row.orderId, row.typeId, row.proposalId ?? (row.code === "prerequisites" ? row.taskId : row.subject)].join("/");
         const detail = row.code === "stock_receipt" ?
-            "A completed job supplied this item, and recorded free stock does not cover uncommitted demand. Verify the receipt in Stock before reserving it." :
+            "Recorded free stock does not cover the uncommitted requirement. Review receipts and existing reservations." :
             row.detail ?? null;
         alerts.set(id, { ...row, id, severity, title, view, detail });
     }

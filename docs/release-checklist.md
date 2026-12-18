@@ -2,6 +2,8 @@
 
 **Release held.** Application version `2.0.2-beta.1`. Windows Installer product version `2.0.2`.
 
+The preflight evidence below identifies the frozen PR #3 source and MSI. Independent audit Groups A through C and checkpoint 1 change the Worker, browser assets and database schema through migration `0017`. The successor candidate requires fresh CI on the exact source, a rebuilt MSI with a new hash, and the installer and hosted acceptance matrices. Include the financial role matrix, cancellation and correction history, allocation recovery at scale, and concurrent budget approval and proposal conversion in staging acceptance. The approved staging import continues under its existing checkpoint and authorization. [Independent audit remediation](independent-audit-remediation.md)
+
 ## Source and Windows preflight
 
 | Check | Result |
@@ -78,3 +80,50 @@ This is a provisional approval summary. Complete the open fields and attach stag
 ## GitHub publication gate
 
 Prepare the [prerelease body](github-prerelease.md), [changelog](../CHANGELOG.md) and [member guide](member-onboarding.md). After the production smoke tests and desktop installation matrix pass, obtain explicit publication approval. Create `v2.0.2-beta.1` on the exact tested source commit, attach its tested MSI and SHA-256 file, and mark the GitHub release as a prerelease.
+
+### Group D release gates
+
+The local candidate includes additive migration 0018. Fresh and populated 0017 upgrade checks passed locally. Private browser acceptance verified linking and conversion for all seven categories, historical receipt reconciliation, downstream reservation and custody-gated closure. Confirm migration compatibility on the hosted release candidate. Verify category mapping and controls, structured receipts, competing and repeated submissions, historical adjustment attribution, discrepancy resolution, guarded reversals and a downstream reservation on the approved hosted environment. Preserve the independent financial role matrix and the staging SDE import checkpoint. Hosted acceptance, successor installer validation and production approval remain pending. [Group D custody evidence](independent-audit-remediation.md#group-d-custody-checkpoint)
+
+### Application checkpoint release gates
+
+The local application candidate with migration 0019 passed 66 workspace tests, 36 Java 21 tests, both Worker dry runs, and fresh and populated 0018 upgrade checks. On the authorized hosted candidate, measure PERF-02 and verify pagination, delta recovery, authorization changes and legacy desktop compatibility under representative load. Keep the current staging SDE import checkpoint. [Scalability and reliability evidence](independent-audit-remediation.md#application-scalability-and-desktop-reliability)
+
+### Release engineering checkpoint
+
+- [x] Verify WC-18 locally with the pinned full SDE, exact content checks, retry recovery, quota failure cases, separate activation and retained snapshot rollback.
+- [x] Rebuild the Windows x64 MSI and verify the application and product versions, upgrade code, per-user shortcut metadata, unsigned status, bundled Java and synthetic SQLite. Preserve the candidate MSI and checksum evidence together.
+- [ ] Freeze the reviewed source, obtain authorization to push it, run **Verify Windows installer** on its exact SHA and retain the workflow ID, Java results, MSI checksum and metadata. The existing frozen MSI and earlier PR CI belong to an older tree.
+- [ ] Test the artifact in a disposable Windows profile. Install and launch from the Start menu, confirm the bundled runtime, record synthetic preferences and mining records, upgrade from the supported 2.0.1 predecessor, verify retention and launch, then uninstall and reinstall. Verify same-version deployment behavior separately if replacing a 2.0.2 build.
+- [ ] Obtain staging-specific approval, confirm account and binding read-only, preserve the verified staging import checkpoint, reconcile the next batch, and check quota and storage. Apply approved migrations or a Worker deployment only when their scope is authorized. Follow the hosted OAuth, custody, pairing and performance checks. [Staging entry procedure](staging-acceptance.md#release-engineering-entry)
+- [ ] Record PERF-02 hosted measurements, rehearse recovery and rollback, and request production rollout and publication approval separately.
+
+WC-01–WC-18 and WC-20 have local verification. WC-19 has local packaging and runtime evidence with hosted CI and the Windows installation matrix pending. The production release remains held. [Release engineering evidence](independent-audit-remediation.md#release-engineering-and-deployment-reliability)
+
+### Candidate freeze gates
+
+- [x] Review release inputs and freeze the intended remediation on `remediation/wintercore-audit`. Record its exact commit and tree in `build/wintercore-freeze/candidate.json`.
+- [x] Pass 72 workspace and 36 Java tests without failures or skips, both Worker dry runs, fresh and populated migration checks, and complete pinned import verification.
+- [x] Confirm the retained local unsigned MSI checksum and desktop input fingerprints. CI still needs to produce its own MSI for the frozen SHA.
+- [x] Record authenticated read-only staging metadata, quotas, SDE counts and secret-name readiness. Public sign-in and functional acceptance stay blocked by route isolation and credential rotation.
+- [x] Push the authorized frozen commit `5c779a7912d51ec3a13f17e2e5727d6511f107ff` to `remediation/wintercore-audit` on `origin`. Windows CI passed on that SHA with 36 Java tests, zero failures, zero errors and zero skips. PR #3 remains unmerged. [Windows installer run 50183016032](https://github.com/NormalManV2/EVE_NWMIN/actions/runs/50183016032)
+- [ ] Execute the disposable Windows install, upgrade, functional, uninstall and reinstall matrix. [VM procedure](deployment.md#disposable-windows-procedure)
+- [x] Remove the exact conflicting staging route under its narrow authorization. Confirm both Custom Domains, deployed Worker versions and D1 bindings are unchanged, and match anonymous API requests to each intended Worker. [Isolation evidence](staging-acceptance.md#staging-isolation-and-containment-checkpoint)
+- [ ] Complete manual staging OAuth credential rotation and stage the replacement in an undeployed staging version. Verify binding names and obtain separate authorization before deployment. Recheck quota before approving any SDE recovery or writes. [Containment and quota](staging-acceptance.md#manual-credential-containment-and-secret-preparation)
+- [ ] Perform hosted identity, custody, reliability, PERF-02 and recovery acceptance, then obtain separate production and publication approval.
+
+### OAuth successor candidate
+
+- [x] Incorporate the verified `fetch_redirect_error` correction in the successor to `5c779a7912d51ec3a13f17e2e5727d6511f107ff`, retaining scope-free ordinary sign-in and explicit skill import. Staging version 9 is a separate diagnostic Worker on migration 0013. [OAuth evidence](staging-acceptance.md#version-9-hosted-sign-in-and-successor-acceptance)
+- [x] Pass 80 workspace and 36 Java 21 tests, live loopback pairing, fresh D1 and populated SQLite upgrade checks, and both Wrangler dry runs. Store the exact local successor commit and tree in the local freeze receipt.
+- [x] Revalidate the retained unsigned MSI checksum and all 51 recorded source fingerprints, including the Windows workflow. The package is suitable for disposable VM testing with identical desktop inputs. Run 50183016032 still attests only the original commit. Do not relabel its MSI as a build of the successor.
+- [ ] Obtain authorization to push the exact successor SHA. Run **Verify Windows installer** for that SHA to collect current Java, pairing, MSI and fingerprint evidence. Verify **Verify WINTERCORE** against the successor in the PR, including the real Workers runtime suite, both dry runs, and the Java pairing job. Record the actual checked-out revision for each run.
+- [ ] Complete the Windows VM matrix, authorized staging migration and pinned SDE recovery, successor deployment, role-based OAuth and desktop pairing acceptance, hosted industrial custody, PERF-02 and recovery. Obtain explicit production and publication approval.
+
+### Frozen candidate Windows CI evidence
+
+GitHub Actions run `50183016032`, attempt `1`, job `154760572904` and artifact `17176886453` correspond to commit `5c779a7912d51ec3a13f17e2e5727d6511f107ff`. The developer workstation verified the downloaded ZIP against the Actions SHA-256 digest `543fe1a1d20ed8d8a1bd653a374faaf131c9783f65944c253e6f77aa9cbba35d`. All 10 JUnit XML reports reconcile to the installer evidence and all 51 source fingerprints match the authorized commit, including expected Windows line-ending conversion in 47 files. [GitHub artifact](https://github.com/NormalManV2/EVE_NWMIN/actions/runs/50183016032/artifacts/17176886453)
+
+Use the **CI-generated** unsigned x64 `WINTERCORE-2.0.2.msi`, SHA-256 `391ae48f41c4d1db7d0ef0d1e9457ebe5e650c586b391dc28ff5a7dacdae0eda`. MSI version `2.0.2` wraps application version `2.0.2-beta.1`. The upgrade code remains `{71073092-30F9-433D-AC16-41E283F9CA19}`. CI passed administrative extraction, bundled Java and synthetic SQLite checks. Independent read-only inspection confirmed the MSI identity, architecture, signature state, per-user scope and Start menu flag.
+
+The local VM handoff is in `build/wintercore-ci/50183016032/vm-handoff`. It holds the CI MSI, supported 2.0.1 predecessor, both installer checksums, Windows evidence and redacted run provenance. The interactive VM matrix remains pending. Hosted staging acceptance remains blocked. [VM procedure](deployment.md#disposable-windows-procedure) · [Staging changes awaiting approval](staging-acceptance.md#staging-changes-awaiting-separate-authorization)

@@ -214,6 +214,14 @@ For a new reservation, `items` contains stock entries with `kind: "stock"`, `typ
 4. Approve one proposal or a selected group. When an estimate is incomplete or exceeds the budget, record the review reason. Converting an approved proposal creates a requested, unassigned order and moves the selected stock holds to it. Continue order approval, assignment and receipt in Operations.
 5. Review the order and allocation history after receipt. A downstream proposal can proceed after its prerequisites are complete and its inputs are committed. Record materials received into physical stock before committing them to downstream work.
 
+Imported task edits cover the title, assignee, department, priority, deadline and parent. Recalculate and approve a new plan revision for changes to recipe-derived scope. In an approved proposal, **Link existing production order** attaches the same material and blueprint commitments to an unused requested order whose output, inputs, pool, routing and deadline match.
+
+Approved industrial work requires an active project, the current approved revision, completed prerequisites, a compatible operating facility and exact committed inputs and blueprint capacity. Eligible corporation producers can claim approved industrial work, and managers can assign it from **Producers**. Producers must have a skill snapshot refreshed within 30 days, meet the order pool requirements and declare unexpired availability with a free slot. An original can serve successive jobs after release. Reserve a separate compatible job hold for each concurrent job, and treat project-wide blueprint capacity as planning coverage.
+
+Cancel started work from the browser when the order has commitments. A corporation manager records the evidence, physical output custody or discrepancy, and the confirmed consumption for every held stock or copy-run line. Confirm that each remainder is unused or recovered and each blueprint original has returned. Keep the order open while consumption or recovery is uncertain. Reconciliation records settlement without crediting produced stock. Continue to verify and count receipts in **Stock** using the producing order reference.
+
+To complete a planned project, confirm the approved target quantity in available corporate stock and enter the verification reference. A corporation manager can record a reasoned exception when the target was formally waived. Open linked orders and unsettled commitments associated with recorded task work block closure.
+
 Managers edit department names, categories, responsible character IDs, and default priorities in **Departments**. The workload lists open work with current assignments, deadlines and known blockers. Use the project queue for live facility, blueprint, stock and producer checks.
 
 | Endpoint | Purpose |
@@ -251,3 +259,21 @@ The dashboard reads existing records. Make changes in the linked project, work o
 Live quote refresh supports The Forge and published items in the active SDE. Cached regional quotes remain readable under the existing expiry policy. A shared refresh budget protects ESI. Record physical stock receipts explicitly before reserving upstream outputs for downstream jobs.
 
 See the [isolated staging and deployment runbook](../docs/deployment.md) and the [production readiness report](../docs/production-readiness.md).
+
+## Order synchronization protocol 2
+
+Previous desktop releases can continue using `GET /api/board?version=...`. An unchanged response carries its existing opaque version. A changed response uses the original full-board shape. The updated desktop falls back after the previous server's explicit JSON 404 for an unknown endpoint.
+
+| Endpoint | Response |
+| --- | --- |
+| `GET /api/board/v2` | Active page, current member, a snapshot continuation in `next`, and the delta start in `cursor`. |
+| `GET /api/board/v2?cursor=...` | Next active page at the original snapshot boundary. |
+| `GET /api/board/v2?mode=delta&cursor=...` | Up to 40 change events as deduplicated full row replacements or removal markers, a new cursor, and `more`. |
+| `GET /api/board/v2?mode=history&q=...&cursor=...` | Page of completed or cancelled orders. Search can continue through empty pages while `next` is present. |
+| `GET /api/board/v2/orders/{id}?before=...` | Current authorized order detail and up to 50 operational history events. A non-null `before` continues to earlier events. |
+
+Initial active synchronization traverses pages in order ID order. After the last page, replay from the initial delta cursor. A creation behind the page cursor arrives in replay. Each delta represents the latest applicable summary for its order. Process removals even if that order was absent from the snapshot. Receipt changes, assignment, settlement and expenditure mutations that advance the order revision enter the same feed. Historic pages use a live keyset and the separate order database. A refreshed search starts at the first page.
+
+Migration 0019 retains the latest 2,048 order change events per corporation. A cursor outside that window or bound to an obsolete manager role returns `reset: true`; discard the prior snapshot and fetch again. Invalid cursors return HTTP 400. Cursors for a different corporation or pilot return HTTP 403. Counts and timestamps in the operational history remain independent of this retention window.
+
+Page and delta responses carry operational summaries. Fetch detail for current eligibility and actions, material reservations, and authorized financial fields. Details join the current project manager and independently enforce corporation scope. The existing expenditure and receipt endpoints remain paginated, and project allocation history retains its existing route. Authenticated responses use `Cache-Control: no-store`.
