@@ -167,3 +167,10 @@ Copy the CI-generated MSI, checksum, `installer-evidence.json`, and the verified
 | Uninstall and reinstall | From that same test profile, uninstall the candidate through Installed Apps or `msiexec.exe /x "WINTERCORE-2.0.2.msi" /l*v uninstall.log`. Confirm application files and shortcuts are removed. Verify expected preference and database retention. Reinstall, launch and confirm one installed product and access to the synthetic data. Restore the VM checkpoint upon completion. | Blocked. |
 
 The staging preflight found a competing production-target Route and exhausted write headroom at the selected import safety margin. Resolve and verify isolation first. Then follow the approved recovery, migration, import, activation and deployment order in the [hosted staging plan](staging-acceptance.md#dependency-ordered-hosted-execution).
+## Web beta Worker mode
+
+Set the plain-text Worker variable `WEB_BETA_MODE` to `true` on the explicitly approved beta version. Omit it or use `false` for normal operations. Any other value fails closed. When uploading a beta build, check the exact source, binding names and values for nonsecret settings, target D1, hostname, compatibility flags, and that workers.dev and preview entry points are disabled. Keep the older Worker off beta traffic unless the older version enforces the same policy.
+
+Beta mode retains OAuth, membership, session validation, board v2 reads, Command Center overview, item and blueprint lookups, read-only planner dependencies and the planner's calculation POST. It rejects all other API operations, including pending OAuth skill-import callbacks, before operational code runs. Browser controls are shared with normal mode and do not grant permission.
+
+The approved production bootstrap and inactive catalog import are separate from beta traffic cutover. D1 bulk imports block the target database. Use a production-only maintenance window before migrations 0005–0006 and the 38 pinned ranges. Keep the prior Worker and empty active pointer during preparation. Hold for a separate decision on migrations 0007–0019, catalog activation and beta deployment.

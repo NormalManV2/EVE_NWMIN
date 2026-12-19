@@ -17,6 +17,7 @@ import { projectRoutes } from "./project-routes.js";
 import { departments, saveDepartment, workload } from "./coordination-departments.js";
 import { commandSection } from "./command-center.js";
 import { dispatchEligibility } from "./industrial-eligibility.js";
+import { webBetaAllows, webBetaEnabled } from "./web-beta.js";
 
 async function route(request, env, preview) {
     const url = new URL(request.url);
@@ -26,8 +27,12 @@ async function route(request, env, preview) {
     if (method === "POST" && request.headers.get("Origin") && request.headers.get("Origin") !== origin) {
         throw new Problem(403, "This request must come from the workspace.");
     }
+    const beta = webBetaEnabled(env);
+    if (beta && !webBetaAllows(method, pathname)) {
+        throw new Problem(403, "This operation is unavailable in the web beta.");
+    }
     if (method === "GET" && pathname === "/auth/login") return beginLogin(env);
-    if (method === "GET" && pathname === "/auth/callback") return finishLogin(request, env);
+    if (method === "GET" && pathname === "/auth/callback") return finishLogin(request, env, !beta);
     if (method === "POST" && pathname === "/api/redeem") {
         return json({ token: await redeem(env, (await body(request)).code) });
     }

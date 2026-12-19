@@ -61,11 +61,15 @@ export function beginLogin(env, profileRevision) {
     return redirect(login + "authorize?" + query, [setCookie("state", state, 600, false)]);
 }
 
-export async function finishLogin(request, env) {
+export async function finishLogin(request, env, allowSkillImport = true) {
     const params = new URL(request.url).searchParams;
     const state = cookie(request, "state");
     if (!state || state !== params.get("state") || !params.get("code")) {
         throw new Problem(400, "Sign-in cancelled or expired. Return to the workspace and sign in again.");
+    }
+    const importingSkills = state.startsWith("skills.");
+    if (importingSkills && !allowSkillImport) {
+        throw new Problem(403, "Skill import is unavailable in the web beta. Sign in again.");
     }
     const grant = await identityJson(login + "token", {
         method: "POST",
@@ -94,7 +98,7 @@ export async function finishLogin(request, env) {
         payload.name.length > 100 || !Array.isArray(payload.aud) || !payload.aud.includes("EVE Online")) {
         throw new Problem(401, "Invalid EVE identity.");
     }
-    if (state.startsWith("skills.")) {
+    if (importingSkills) {
         const { member } = await authenticate(request, env, false);
         if (member.pilot !== pilot) throw new Problem(403, "Authorize the same pilot who joined the program.");
         const scopes = Array.isArray(payload.scp) ? payload.scp : String(payload.scp ?? "").split(" ");

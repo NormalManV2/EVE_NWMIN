@@ -2161,6 +2161,78 @@ test("production routes require membership, protect browser writes and redeem co
     assert.equal((await worker.fetch(new Request(origin + "/auth/login?member"), env)).status, 503);
 });
 
+test("web beta permits authenticated planning and board reads and rejects operational writes", async t => {
+    const db = await rifterFixture(t, true);
+    const env = { DB: db, PUBLIC_ORIGIN: origin, NWMIN_MANAGERS: "1", WEB_BETA_MODE: "true" };
+    await createOrder(db, manager, request);
+    const cookieFor = async identity => {
+        const login = await browserLogin(env, identity, false);
+        return login.headers.getSetCookie().find(value => value.startsWith("session=")).split(";")[0];
+    };
+    const managerCookie = await cookieFor(manager);
+    const memberCookie = await cookieFor(member);
+    const send = (method, path, cookie, input, settings = env) => worker.fetch(new Request(origin + path, {
+        method, headers: { ...(cookie ? { Cookie: cookie } : {}), ...(input ? { "Content-Type": "application/json" } : {}) },
+        body: input ? JSON.stringify(input) : undefined
+    }), settings);
+    const initial = await responseJson(send("GET", "/api/board/v2", managerCookie));
+    assert.equal(initial.member.manager, true);
+    const id = initial.orders[0].id;
+    for (const path of [
+        "/api/board/v2?mode=history", "/api/board/v2?mode=delta&cursor=" + encodeURIComponent(initial.cursor),
+        "/api/board/v2/orders/" + id, "/api/command-center", "/api/items?id=587",
+        "/api/blueprints?productId=587", "/api/blueprints/691", "/api/blueprints/691/availability?runs=2",
+        "/api/blueprint-inventory", "/api/production-facilities", "/api/industry-reference"
+    ]) {
+        assert.equal((await send("GET", path, managerCookie)).status, 200, path);
+        assert.equal((await send("GET", path)).status, 401, path);
+    }
+    assert.equal((await responseJson(send("GET", "/api/board/v2", memberCookie))).member.manager, false);
+    for (const advanced of [undefined, {}]) {
+        const body = { typeId: 587, quantity: 2, advanced };
+        const plan = await responseJson(send("POST", "/api/production-plan", managerCookie, body));
+        assert.ok(plan.requirements.some(line => line.typeId === 34));
+        assert.equal((await send("POST", "/api/production-plan", undefined, body)).status, 401);
+    }
+    const mutations = [
+        ["/api/stock", { item: "Tritanium", previous: 0, quantity: 10, reason: "Fixture" }],
+        ["/api/orders", request],
+        ["/api/orders/" + id, { next: "APPROVED", revision: 1 }],
+        ["/api/orders/" + id, { operation: "actual", revision: 1, costs: { Installation: "1" } }],
+        ["/api/orders/" + id, { operation: "partial_delivery", revision: 1, quantity: 1 }],
+        ["/api/orders/" + id, { operation: "settle", revision: 1 }],
+        ["/api/orders/" + id + "/receipts", {}],
+        ["/api/projects", {}], ["/api/projects/" + id + "/status", { status: "completed" }],
+        ["/api/projects/" + id + "/allocations", {}], ["/api/projects/" + id + "/proposals", {}],
+        ["/api/producers/assign", {}], ["/api/producers/profile", {}],
+        ["/api/blueprint-inventory", {}], ["/api/production-facilities", {}],
+        ["/api/industry-reference/refresh", {}], ["/api/industry-reference/market-quote", {}],
+        ["/api/pair", {}], ["/api/redeem", {}], ["/api/future-operation", {}]
+    ];
+    for (const cookie of [managerCookie, memberCookie]) {
+        for (const [path, body] of mutations) {
+            const response = await send("POST", path, cookie, body);
+            assert.equal(response.status, 403, path);
+            assert.match((await response.json()).error, /unavailable in the web beta/);
+        }
+        for (const path of ["/auth/producer-skills", "/api/command-center/financial", "/api/stock",
+            "/api/projects", "/api/orders/" + id + "/receipts", "/api/orders/" + id + "/expenditure",
+            "/api/blueprints/691/unknown", "/api/future-view"]) {
+            assert.equal((await send("GET", path, cookie)).status, 403, path);
+        }
+    }
+    assert.equal((await send("PATCH", "/api/production-plan", managerCookie, {})).status, 403);
+    assert.equal((await send("POST", "/api/production-plan/", managerCookie, {})).status, 403);
+    assert.equal((await send("POST", "/api/%73tock", managerCookie, mutations[0][1])).status, 403);
+    assert.equal((await send("POST", "/api/blueprints/691/availability", managerCookie, {})).status, 403);
+    assert.equal(db.prepare("SELECT count(*) AS count FROM stock").bind().first().count, 0);
+    assert.deepEqual((await responseJson(send("GET", "/api/board/v2", managerCookie))).orders, initial.orders);
+    assert.equal((await send("POST", "/api/stock", managerCookie, mutations[0][1], { ...env, WEB_BETA_MODE: "false" })).status, 200);
+    assert.equal((await send("GET", "/api/board/v2", managerCookie, undefined, { ...env, WEB_BETA_MODE: "typo" })).status, 503);
+    assert.equal((await send("POST", "/api/logout", memberCookie, {})).status, 200);
+    assert.equal((await send("GET", "/api/board/v2", memberCookie)).status, 401);
+});
+
 test("EVE sign-in checks state, token audience and current corporation membership", async t => {
     const env = { DB: database(t), PUBLIC_ORIGIN: origin, NWMIN_MANAGERS: "1",
         EVE_CLIENT_ID: "test-client", EVE_CLIENT_SECRET: "fixture" };
@@ -2210,10 +2282,13 @@ test("EVE sign-in checks state, token audience and current corporation membershi
     const callback = value => worker.fetch(new Request(origin + "/auth/callback?code=test&state=" + value,
         { headers: { Cookie: "state=" + state } }), env);
     assert.equal((await callback("invalid")).status, 400);
+    env.WEB_BETA_MODE = "true";
     const login = await callback(state);
     assert.equal(login.status, 303);
     assert.match(login.headers.getSetCookie().find(value => value.startsWith("session=")), /HttpOnly; SameSite=Lax; Max-Age=28800; Secure/);
     const cookie = login.headers.getSetCookie().find(value => value.startsWith("session=")).split(";")[0];
+    assert.equal((await (await worker.fetch(new Request(origin + "/api/board/v2", { headers: { cookie } }), env)).json()).member.manager, true);
+    env.WEB_BETA_MODE = "false";
     const snapshot = () => worker.fetch(new Request(origin + "/api/board", { headers: { cookie } }), env);
     assert.equal((await (await snapshot()).json()).member.manager, true);
     const beginImport = () => worker.fetch(new Request(origin + "/auth/producer-skills", { headers: { cookie } }), env);
@@ -2225,6 +2300,11 @@ test("EVE sign-in checks state, token audience and current corporation membershi
     const importState = grant.searchParams.get("state");
     const finishImport = () => worker.fetch(new Request(origin + "/auth/callback?code=test&state=" + importState,
         { headers: { cookie: cookie + "; state=" + importState } }), env);
+    env.WEB_BETA_MODE = "true";
+    const blockedCallback = await finishImport();
+    assert.equal(blockedCallback.status, 403);
+    assert.match(await blockedCallback.text(), /Skill import is unavailable/);
+    env.WEB_BETA_MODE = "false";
     assert.equal((await finishImport()).status, 403);
     scopes = ["esi-skills.read_skills.v1"];
     pilot = builder.pilot;
