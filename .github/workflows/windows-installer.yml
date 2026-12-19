@@ -1,0 +1,94 @@
+name: Verify Windows installer
+
+on:
+  push:
+    branches: [remediation/wintercore-audit]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-installer:
+    if: github.event_name != 'pull_request' || github.head_ref != 'remediation/wintercore-audit' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.24.0"
+      - name: Provision pinned Temurin and WiX
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA -or $LASTEXITCODE) {
+            throw 'Checked-out source does not match the workflow event revision.'
+          }
+          $jdkArchive = Join-Path $env:RUNNER_TEMP 'temurin-21.zip'
+          $jdkFolder = Join-Path $env:RUNNER_TEMP 'temurin'
+          Invoke-WebRequest -Uri 'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_windows_hotspot_21.0.13.1_2.zip' -OutFile $jdkArchive -TimeoutSec 180
+          if ((Get-FileHash -LiteralPath $jdkArchive -Algorithm SHA256).Hash -ne 'BBEBEA1469996B276683C9299C227B294F85C847039C82633218186A4AD4FBF2') {
+            throw 'Temurin archive checksum mismatch.'
+          }
+          Expand-Archive -LiteralPath $jdkArchive -DestinationPath $jdkFolder
+          $jdk = Join-Path $jdkFolder 'jdk-21.0.13.1+2'
+          if (!(Test-Path -LiteralPath (Join-Path $jdk 'bin/jpackage.exe'))) { throw 'Temurin jpackage is missing.' }
+          "JAVA_HOME=$jdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $jdk 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $archive = Join-Path $env:RUNNER_TEMP 'wix314-binaries.zip'
+          $wix = Join-Path $env:RUNNER_TEMP 'wix314'
+          Invoke-WebRequest -Uri 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip' -OutFile $archive -TimeoutSec 180
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31') {
+            throw 'WiX archive checksum mismatch.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $wix
+          $wix | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Test Java with local D1 and build the MSI
+        shell: pwsh
+        run: |
+          if ((Get-FileHash gradle/wrapper/gradle-wrapper.jar -Algorithm SHA256).Hash -ne '238e777fcddd7e34f9708186085def2abd6e08e658505b38718d79d74c21abd5') {
+            throw 'Gradle wrapper JAR checksum mismatch.'
+          }
+          npm.cmd --prefix workspace ci
+          if ($LASTEXITCODE) { throw 'npm ci failed.' }
+          $out = Join-Path $env:RUNNER_TEMP 'preview.out'
+          $err = Join-Path $env:RUNNER_TEMP 'preview.err'
+          $preview = Start-Process -FilePath $env:ComSpec -ArgumentList '/d','/c','npm.cmd --prefix workspace run dev' -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
+          try {
+            $ready = $false
+            for ($attempt = 0; $attempt -lt 60 -and !$preview.HasExited; $attempt++) {
+              try {
+                $ready = (Invoke-WebRequest -Uri 'http://127.0.0.1:8787/api/preview' -TimeoutSec 2).StatusCode -eq 200
+              } catch { }
+              if ($ready) { break }
+              Start-Sleep -Seconds 1
+            }
+            if (!$ready) { Get-Content $out,$err; throw 'Loopback preview did not start.' }
+            $env:EVENWMIN_PREVIEW_PORT = '8787'
+            .\gradlew.bat --no-daemon test windowsInstaller "-PwindowsInstallerOutput=build/windows-candidate"
+            if ($LASTEXITCODE) { throw 'Java tests or MSI build failed.' }
+          } finally {
+            if (!$preview.HasExited) { & taskkill.exe /PID $preview.Id /T /F }
+          }
+      - name: Validate MSI and collect evidence
+        shell: powershell
+        run: |
+          $msi = @(Get-ChildItem build/windows-candidate -Filter *.msi -File)
+          if ($msi.Count -ne 1) { throw 'Expected one candidate MSI.' }
+          .\packaging\Verify-WindowsInstaller.ps1 -Msi $msi[0].FullName -OutputDirectory build/windows-evidence
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            build/windows-candidate/*.msi
+            build/windows-evidence/*.json
+            build/windows-evidence/*.sha256
+            build/test-results/test/TEST-*.xml
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

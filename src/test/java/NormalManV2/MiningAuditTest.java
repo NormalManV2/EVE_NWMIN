@@ -87,11 +87,13 @@ class MiningAuditTest {
             try (exchange) {
                 String requested = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
                 if (requested.contains("90000002")) {
-                    exchange.sendResponseHeaders(404, -1);
+                    exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(404, -1);
                     return;
                 }
                 byte[] body = "[{\"id\":90000001,\"name\":\"Outside Miner\"}]".getBytes(StandardCharsets.UTF_8);
-                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
                 exchange.getResponseBody().write(body);
             }
         });
@@ -124,6 +126,7 @@ class MiningAuditTest {
             String body;
             int status = 200;
             if (path.equals("/corporation/" + CORP + "/mining/observers")) {
+                exchange.getResponseHeaders().set("X-Pages", "1");
                 sawAuthenticatedLedger.set("Bearer fixture-token".equals(exchange.getRequestHeaders().getFirst("Authorization")));
                 body = "[{\"observer_id\": " + REFINERY + "}]";
             } else if (path.equals("/corporation/" + CORP + "/mining/observers/" + REFINERY)) {
@@ -158,6 +161,7 @@ class MiningAuditTest {
                 body = "{}";
             }
             byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
             exchange.sendResponseHeaders(status, bytes.length);
             exchange.getResponseBody().write(bytes);
         }

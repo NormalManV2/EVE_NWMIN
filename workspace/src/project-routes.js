@@ -3,8 +3,9 @@ import { activityFor, listProjects, projectDetails } from "./project-report.js";
 import { categories, findProject, idPattern, managerOnly, priorities, select, statuses, taskCategories, text, uuid, whole } from "./project-store.js";
 import { changeTask, importTasks, saveTask } from "./project-tasks.js";
 import { applyProjectPlan, createProject, readPlan, recalculateProject, recordExpense, recordNote, transitionProject, updateProject } from "./projects.js";
-import { allocationHistory, changeAllocations, previewAllocations } from "./project-allocations.js";
+import { activeAllocationPage, allocationHistory, changeAllocations, previewAllocations } from "./project-allocations.js";
 import { convertProposal, generateProposals, proposalHistory, readProposals, reviewProposals } from "./work-proposals.js";
+import { canViewProjectFinances, viewProjectFinances, viewFinancialActivity, viewFinancialPlan } from "./financial-access.js";
 
 function positiveParam(value, label, fallback, min = 1) {
     if (value === null) return fallback;
@@ -19,7 +20,8 @@ export async function projectRoutes(request, url, db, member, checkMembership) {
     if (url.pathname === "/api/projects") {
         if (method === "GET") {
             const status = params.has("status") ? select(params.get("status"), ["", ...statuses], "project status") : "";
-            return json({ ...await listProjects(db, member, { offset: positiveParam(params.get("offset"), "offset", 0, 0), status }),
+            const page = await listProjects(db, member, { offset: positiveParam(params.get("offset"), "offset", 0, 0), status });
+            return json({ ...page, items: page.items.map(item => viewProjectFinances(item, member)),
                 categories, taskCategories, priorities, statuses });
         }
         if (method === "POST") return json(await createProject(db, member, await body(request, 80000), checkMembership), 201);
@@ -27,18 +29,25 @@ export async function projectRoutes(request, url, db, member, checkMembership) {
     if (!idPattern.test(id ?? "") || url.pathname.split("/").length > 6) throw new Problem(404, "Project route not found.");
     const project = await findProject(db, member, id);
     if (method === "GET") {
-        if (!section) return json({ ...await projectDetails(db, project, member), viewer: member.pilot, categories, taskCategories, priorities });
-        if (section === "allocations" && !child) return json(await previewAllocations(db, project));
+        const finance = canViewProjectFinances(member, project.manager);
+        if (!section) return json({ ...viewProjectFinances(await projectDetails(db, project, member), member),
+            viewer: member.pilot, categories, taskCategories, priorities });
+        if (section === "allocations" && !child) return json(params.has("after") ?
+            await activeAllocationPage(db, project, uuid(params.get("after"), "allocation cursor")) :
+            await previewAllocations(db, project));
         if (section === "proposals") {
-            if (child === "history") return json(await proposalHistory(db, project,
-                params.has("id") ? uuid(params.get("id"), "proposal ID") : null));
+            if (child === "history") return json((await proposalHistory(db, project,
+                params.has("id") ? uuid(params.get("id"), "proposal ID") : null)).map(row => viewFinancialActivity(row, finance)));
             if (!child || idPattern.test(child)) return json(await readProposals(db, project, member, child));
         }
         if (section === "allocations" && child === "history") return json(await allocationHistory(db, project,
             positiveParam(params.get("before"), "allocation history cursor", Number.MAX_SAFE_INTEGER)));
-        if (section === "plans" && child) return json(await readPlan(db, project, positiveParam(child, "plan revision")));
-        if (section === "activity" && !child) return json(await activityFor(db, project,
-            positiveParam(params.get("before"), "history cursor", Number.MAX_SAFE_INTEGER), params.has("taskId") ? uuid(params.get("taskId"), "task ID") : null));
+        if (section === "plans" && child) return json(viewFinancialPlan(await readPlan(db, project, positiveParam(child, "plan revision")), finance));
+        if (section === "activity" && !child) {
+            const page = await activityFor(db, project, positiveParam(params.get("before"), "history cursor", Number.MAX_SAFE_INTEGER),
+                params.has("taskId") ? uuid(params.get("taskId"), "task ID") : null);
+            return json({ ...page, items: page.items.map(row => viewFinancialActivity(row, finance)).filter(Boolean) });
+        }
         if (section === "orders" && !child) {
             managerOnly(member);
             const q = text(params.get("q") ?? "", "an order search", 100).toLowerCase();

@@ -1,7 +1,10 @@
 package NormalManV2;
 
 import com.google.gson.Gson;
-import com.google.gson.JsonParseException;
+import com.google.gson.GsonBuilder;
+import com.google.gson.Strictness;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import com.google.gson.annotations.SerializedName;
 import com.google.gson.reflect.TypeToken;
 
@@ -12,6 +15,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZonedDateTime;
@@ -27,14 +31,16 @@ import java.util.Map;
 import java.util.Set;
 
 final class EsiClient {
-    private static final Gson JSON = new Gson();
+    private static final Gson JSON = new GsonBuilder().setStrictness(Strictness.STRICT).create();
+    private static final int MIB = 1024 * 1024;
+    private static final int MAX_PAGES = 128;
     static final URI TRANQUILITY = URI.create("https://esi.evetech.net");
     private final HttpClient http;
     private final URI base;
     private final String token;
     private final String userAgent;
     private final LinkedHashMap<MarketKey, CachedOrders> marketCache = new LinkedHashMap<>(32, 0.75f, true);
-    private CachedPrices priceCache = new CachedPrices(Map.of(), Instant.MIN);
+    private volatile CachedPrices priceCache = new CachedPrices(Map.of(), Instant.MIN);
 
     EsiClient(HttpClient http, URI base, String token, String userAgent) {
         this.http = http;
@@ -54,7 +60,8 @@ final class EsiClient {
 
     List<MarketOrder> stationOrders(long region, long station, long type) throws IOException, InterruptedException {
         MarketKey key = new MarketKey(region, station, type);
-        CachedOrders cached = marketCache.get(key);
+        CachedOrders cached;
+        synchronized (marketCache) { cached = marketCache.get(key); }
         if (cached != null && Instant.now().isBefore(cached.expires())) {
             return cached.orders();
         }
@@ -62,9 +69,12 @@ final class EsiClient {
         var book = pages(path, false, new TypeToken<List<MarketOrder>>() {});
         List<MarketOrder> orders = book.rows().stream().filter(order -> order.location() == station).toList();
         if (Instant.now().isBefore(book.expires())) {
-            marketCache.put(key, new CachedOrders(orders, book.expires()));
-            if (marketCache.size() > 256) {
-                marketCache.pollFirstEntry();
+            synchronized (marketCache) {
+                CachedOrders current = marketCache.get(key);
+                if (current == null || !current.expires().isAfter(book.expires())) {
+                    marketCache.put(key, new CachedOrders(orders, book.expires()));
+                    if (marketCache.size() > 256) marketCache.pollFirstEntry();
+                }
             }
         }
         return orders;
@@ -78,10 +88,11 @@ final class EsiClient {
     }
 
     Map<Long, BigDecimal> prices() throws IOException, InterruptedException {
-        if (Instant.now().isBefore(priceCache.expires())) {
-            return priceCache.prices();
+        CachedPrices cached = priceCache;
+        if (Instant.now().isBefore(cached.expires())) {
+            return cached.prices();
         }
-        HttpResponse<String> response = send(request("/markets/prices").GET().build());
+        HttpResponse<byte[]> response = send(request("/markets/prices").GET().build());
         List<MarketPrice> prices = readList(response, new TypeToken<>() {});
         Map<Long, BigDecimal> byType = new HashMap<>();
         for (MarketPrice price : prices) {
@@ -89,8 +100,11 @@ final class EsiClient {
                 byType.put(price.typeId(), price.average());
             }
         }
-        priceCache = new CachedPrices(Map.copyOf(byType), expiry(response));
-        return priceCache.prices();
+        CachedPrices refreshed = new CachedPrices(Map.copyOf(byType), expiry(response));
+        synchronized (this) {
+            if (!priceCache.expires().isAfter(refreshed.expires())) priceCache = refreshed;
+        }
+        return refreshed.prices();
     }
 
     Map<String, ItemType> resolveItems(List<InventoryList.Item> items) throws IOException, InterruptedException {
@@ -120,20 +134,21 @@ final class EsiClient {
         Map<Long, String> names = new HashMap<>();
         for (int start = 0; start < requested.size(); start += 1000) {
             List<Long> batch = requested.subList(start, Math.min(start + 1000, requested.size()));
-            resolveNames(batch, names);
+            resolveNames(batch, names, new int[]{64});
         }
         return names;
     }
 
-    private void resolveNames(List<Long> ids, Map<Long, String> names) throws IOException, InterruptedException {
+    private void resolveNames(List<Long> ids, Map<Long, String> names, int[] remaining) throws IOException, InterruptedException {
+        if (--remaining[0] < 0) throw new IOException("ESI name resolution exceeded the retired-ID search limit.");
         HttpRequest lookup = postJson("/universe/names", ids);
-        HttpResponse<String> response = http.send(lookup, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<byte[]> response = http.send(lookup, BoundedHttpBody.handler(2 * MIB, 30));
         if (response.statusCode() == 404) {
             // Isolate retired IDs so they do not hide the names of valid IDs in the same batch.
             if (ids.size() > 1) {
                 int middle = ids.size() / 2;
-                resolveNames(ids.subList(0, middle), names);
-                resolveNames(ids.subList(middle, ids.size()), names);
+                resolveNames(ids.subList(0, middle), names, remaining);
+                resolveNames(ids.subList(middle, ids.size()), names, remaining);
             }
             return;
         }
@@ -150,36 +165,58 @@ final class EsiClient {
             throws IOException, InterruptedException {
         List<T> rows = new ArrayList<>();
         int pages = 1;
+        long bytes = 0;
+        var orderIds = new java.util.HashSet<Long>();
+        Instant deadline = Instant.now().plusSeconds(120);
         String lastModified = null;
+        String expiresHeader = null;
         String separator = path.contains("?") ? "&" : "?";
         Instant expires = Instant.MAX;
         for (int page = 1; page <= pages; page++) {
+            if (Instant.now().isAfter(deadline)) throw new IOException("ESI pagination exceeded its time budget.");
             HttpRequest.Builder request = request(path + separator + "page=" + page);
             if (authenticated) {
+                if (token == null || token.length() > 16384 || !token.matches("[A-Za-z0-9._~-]+")) {
+                    throw new IOException("Enter a valid EVE access token or sign in again.");
+                }
                 request.header("Authorization", "Bearer " + token);
             }
-            HttpResponse<String> response = send(request.GET().build());
+            HttpResponse<byte[]> response = send(request.GET().build());
+            bytes += response.body().length;
+            if (bytes > 32L * MIB) throw new IOException("The complete ESI dataset exceeds the supported size.");
             int pageCount = pageCount(response);
             String pageModified = response.headers().firstValue("Last-Modified").orElse("");
+            String pageExpires = response.headers().firstValue("Expires").orElse("");
             if (page == 1) {
                 pages = pageCount;
                 lastModified = pageModified;
-            } else if (pageCount != pages || !pageModified.equals(lastModified)) {
+                expiresHeader = pageExpires;
+                if (pages > 1 && pageModified.isEmpty() && pageExpires.isEmpty()) {
+                    throw new IOException("ESI omitted the source timestamps for a multi-page dataset.");
+                }
+            } else if (pageCount != pages || !pageModified.equals(lastModified) ||
+                    (lastModified.isEmpty() && !pageExpires.equals(expiresHeader))) {
                 throw new IOException("ESI refreshed " + response.uri().getPath() + " before all pages loaded. Try again.");
             }
             Instant pageExpiry = expiry(response);
             if (pageExpiry.isBefore(expires)) {
                 expires = pageExpiry;
             }
-            rows.addAll(readList(response, type));
+            var batch = readList(response, type);
+            for (T row : batch) {
+                if (row instanceof MarketOrder order && !orderIds.add(order.id())) {
+                    throw new IOException("ESI repeated an order across pages. Refresh the complete order book.");
+                }
+            }
+            rows.addAll(batch);
         }
         return new PageResult<>(rows, expires);
     }
 
     private static int pageCount(HttpResponse<?> response) throws IOException {
         try {
-            int count = Integer.parseInt(response.headers().firstValue("X-Pages").orElse("1"));
-            if (count > 0) {
+            int count = Integer.parseInt(response.headers().firstValue("X-Pages").orElse(""));
+            if (count > 0 && count <= MAX_PAGES && response.headers().allValues("X-Pages").size() == 1) {
                 return count;
             }
         } catch (NumberFormatException ignored) {
@@ -208,11 +245,28 @@ final class EsiClient {
                 .header("X-Compatibility-Date", "2025-12-16");
     }
 
-    private HttpResponse<String> send(HttpRequest request) throws IOException, InterruptedException {
-        return check(request, http.send(request, HttpResponse.BodyHandlers.ofString()));
+    private HttpResponse<byte[]> send(HttpRequest request) throws IOException, InterruptedException {
+        String path = request.uri().getPath();
+        int limit = path.equals("/markets/prices") ? 8 * MIB : path.startsWith("/corporation/") || path.endsWith("/alliancehistory")
+                ? MIB : 2 * MIB;
+        for (int attempt = 0; ; attempt++) {
+            HttpResponse<byte[]> response = http.send(request, BoundedHttpBody.handler(limit, 30));
+            int status = response.statusCode();
+            if (!request.method().equals("GET") || attempt == 2 ||
+                    !(status == 429 || status == 502 || status == 503 || status == 504)) return check(request,response);
+            String remaining = response.headers().firstValue("X-ESI-Error-Limit-Remain").orElse("");
+            if (remaining.matches("[01]")) return check(request,response);
+            long wait = 250L << attempt;
+            String retry = response.headers().firstValue("Retry-After").orElse("");
+            if (!retry.isEmpty()) {
+                if (!retry.matches("[0-9]{1,2}") || Integer.parseInt(retry) > 2) return check(request,response);
+                wait = Math.max(wait, 1000L * Integer.parseInt(retry));
+            } else if (status == 429) return check(request,response);
+            Thread.sleep(wait);
+        }
     }
 
-    private static HttpResponse<String> check(HttpRequest request, HttpResponse<String> response) throws IOException {
+    private static HttpResponse<byte[]> check(HttpRequest request, HttpResponse<byte[]> response) throws IOException {
         if (response.statusCode() == 200) {
             return response;
         }
@@ -228,7 +282,7 @@ final class EsiClient {
         throw new IOException(message);
     }
 
-    private static <T> List<T> readList(HttpResponse<String> response, TypeToken<List<T>> type) throws IOException {
+    private static <T> List<T> readList(HttpResponse<byte[]> response, TypeToken<List<T>> type) throws IOException {
         List<T> data = readJson(response, type);
         if (data.contains(null)) {
             throw new IOException("ESI returned an incomplete response for " + response.uri().getPath() + ".");
@@ -236,16 +290,71 @@ final class EsiClient {
         return data;
     }
 
-    private static <T> T readJson(HttpResponse<String> response, TypeToken<T> type) throws IOException {
+    private static <T> T readJson(HttpResponse<byte[]> response, TypeToken<T> type) throws IOException {
         try {
-            T data = JSON.fromJson(response.body(), type);
+            String media = response.headers().firstValue("Content-Type").orElse("").split(";",2)[0].strip();
+            if (!media.equalsIgnoreCase("application/json")) throw new IOException("ESI did not return JSON.");
+            JsonElement tree = JSON.fromJson(new String(response.body(), StandardCharsets.UTF_8),JsonElement.class);
+            validateResponse(response.uri().getPath(), tree);
+            T data = JSON.fromJson(tree, type);
             if (data != null) {
                 return data;
             }
-        } catch (JsonParseException failure) {
-            throw new IOException("ESI returned invalid JSON for " + response.uri().getPath() + ".", failure);
+        } catch (RuntimeException failure) {
+            throw new IOException("ESI returned invalid JSON for " + response.uri().getPath() + ".");
         }
         throw new IOException("ESI returned an empty response for " + response.uri().getPath() + ".");
+    }
+
+    private static void validateResponse(String path, JsonElement tree) throws IOException {
+        if (tree == null || tree.isJsonNull()) throw new IOException("ESI returned an empty response.");
+        JsonElement rows = tree;
+        if (path.endsWith("/universe/ids")) {
+            if (!tree.isJsonObject()) throw new IOException("ESI returned an invalid item lookup.");
+            rows = tree.getAsJsonObject().get("inventory_types");
+            if (rows == null) return; // ESI can omit categories without matches.
+        }
+        if (!rows.isJsonArray()) throw new IOException("ESI returned an invalid list.");
+        for (JsonElement entry : rows.getAsJsonArray()) {
+            if (!entry.isJsonObject()) throw new IOException("ESI returned an invalid record.");
+            JsonObject row = entry.getAsJsonObject();
+            if (path.endsWith("/orders")) {
+                integers(row,"order_id","location_id","volume_remain","min_volume");
+                field(row,"price",0);
+                field(row,"is_buy_order",2);
+            } else if (path.endsWith("/mining/observers")) integers(row,"observer_id");
+            else if (path.contains("/mining/observers/")) {
+                integers(row,"character_id","recorded_corporation_id","type_id","quantity");
+                field(row,"last_updated",1);
+            } else if (path.endsWith("/alliancehistory")) {
+                integers(row,"record_id");
+                field(row,"start_date",1);
+                if (row.has("alliance_id") && !row.get("alliance_id").isJsonNull()) integers(row,"alliance_id");
+            } else if (path.endsWith("/markets/prices")) {
+                integers(row,"type_id");
+                if (row.has("average_price") && !row.get("average_price").isJsonNull()) field(row,"average_price",0);
+            } else {
+                integers(row,"id");
+                field(row,"name",1);
+            }
+        }
+    }
+
+    private static void integers(JsonObject row, String... names) throws IOException {
+        for (String name : names) {
+            try { field(row,name,0).getAsBigDecimal().longValueExact(); }
+            catch (ArithmeticException | NumberFormatException invalid) { throw new IOException("ESI returned an invalid integer field."); }
+        }
+    }
+
+    private static JsonElement field(JsonObject row, String name, int kind) throws IOException {
+        var value = row.get(name);
+        if (value == null || !value.isJsonPrimitive()) throw new IOException("ESI omitted a required field.");
+        var primitive = value.getAsJsonPrimitive();
+        if (!(kind == 0 ? primitive.isNumber() : kind == 1 ? primitive.isString() : primitive.isBoolean())) {
+            throw new IOException("ESI returned an unexpected field type.");
+        }
+        return value;
     }
 
     record Observer(@SerializedName("observer_id") long id) {
@@ -270,13 +379,19 @@ final class EsiClient {
     record AllianceChange(@SerializedName("start_date") String date,
                           @SerializedName("record_id") long recordId,
                           @SerializedName("alliance_id") Long allianceId) {
+        AllianceChange {
+            if (recordId <= 0 || allianceId != null && allianceId <= 0) throw new IllegalArgumentException("Invalid alliance history.");
+            Instant.parse(date);
+        }
         Instant start() {
             return Instant.parse(date);
         }
     }
 
     private record MarketPrice(@SerializedName("type_id") long typeId,
-                               @SerializedName("average_price") BigDecimal average) {}
+                               @SerializedName("average_price") BigDecimal average) {
+        MarketPrice { if (typeId <= 0) throw new IllegalArgumentException("Invalid price identity."); }
+    }
 
     record ItemType(long id, String name) {}
 
@@ -285,7 +400,13 @@ final class EsiClient {
                        @SerializedName("is_buy_order") boolean buy,
                        @SerializedName("volume_remain") long available,
                        @SerializedName("min_volume") long minimum,
-                       String issued, BigDecimal price) {}
+                       String issued, BigDecimal price) {
+        MarketOrder {
+            if (id <= 0 || location <= 0 || available < 0 || minimum <= 0 || price == null || price.signum() <= 0) {
+                throw new IllegalArgumentException("Invalid market order.");
+            }
+        }
+    }
 
     private record MarketKey(long region, long station, long type) {}
     private record CachedOrders(List<MarketOrder> orders, Instant expires) {}

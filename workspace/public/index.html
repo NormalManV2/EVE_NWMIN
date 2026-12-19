@@ -98,7 +98,11 @@
     <label>Count on hand<input name="quantity" type="number" min="0" max="999999999" required></label>
     <label>Adjustment reason<input name="reason" maxlength="600" required></label>
     <button>Save count</button></form><details id="stockHistory"><summary>Stock adjustment history</summary><div></div></details><p role="alert"></p></dialog>
-  <dialog id="ledger"><div class="bar"><h2>Actual job amounts</h2><button class="close">Close</button></div>
-    <form id="actualForm"><div id="actualFields"></div><button>Save actuals</button><p role="alert"></p></form></dialog>
+  <dialog id="ledger"><div class="bar"><h2>Order expenditure</h2><button class="close">Close</button></div>
+    <p>Enter ISK amounts supported by your records. These are workspace records.</p>
+    <form id="actualForm"><div id="actualFields"></div>
+    <label>Recording or correction reason <textarea name="reason" maxlength="1000"></textarea></label>
+    <button>Save expenditure</button><p role="alert"></p></form>
+    <details id="expenditureHistory"><summary>Expenditure history</summary><div></div></details></dialog>
 </body>
 </html>

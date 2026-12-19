@@ -105,25 +105,36 @@ export async function commit(db, project, member, kind, event, changes = {}, com
     return { id: project.id, revision: result.results[0].revision };
 }
 
-export async function tasksFor(db, corporation, projectIds, { reservations = true } = {}) {
+export async function tasksFor(db, corporation, projectIds, { reservations = true, taskId = null } = {}) {
     const { results } = await db.prepare(`SELECT t.*,o.status AS order_status,o.item AS order_item,o.quantity AS order_quantity,
         o.assignee AS order_assignee,o.assignedTo AS order_assigned_to,o.batches AS order_batches,o.actual AS order_actual,
+        o.requester AS order_requester,o.plan->'estimate' AS order_estimate,
+        c.produced,c.assigned,c.awaiting_pickup,c.in_transit,c.delivered,c.received,c.accepted,c.disputed,c.fulfilled AS custody_fulfilled,c.fulfilled_order,
+        CASE WHEN o.status='CANCELLED' THEN coalesce(o.cancellation_review->>'priorStatus',
+            (SELECT e.value->>'from' FROM json_each(o.history) e WHERE e.value->>'from' IS NOT NULL ORDER BY e.key DESC LIMIT 1))
+        END AS order_status_at_cancellation,
         ${reservations ? "o.combined_reserved" : "NULL"} AS order_reserved,o.revision AS order_revision,o.due AS order_due
         FROM json_each(?) projects CROSS JOIN project_tasks t ON t.corporation=? AND t.project_id=projects.value
-        LEFT JOIN ${reservations ? "orders_with_allocations" : "orders"} o ON o.corporation=t.corporation AND o.id=t.order_id ORDER BY t.project_id,t.id`)
-        .bind(JSON.stringify(projectIds), corporation).all();
+        LEFT JOIN ${reservations ? "orders_with_allocations" : "orders"} o ON o.corporation=t.corporation AND o.id=t.order_id
+        LEFT JOIN order_fulfillment c ON c.corporation=o.corporation AND c.id=o.id
+        ${taskId === null ? "" : "WHERE t.id=?"} ORDER BY t.project_id,t.id`)
+        .bind(JSON.stringify(projectIds), corporation, ...(taskId === null ? [] : [taskId])).all();
     return results.map(row => ({ id: row.id, projectId: row.project_id, parentId: row.parent_id, ...JSON.parse(row.details),
         status: row.status, completedQuantity: row.fulfilled, actualCost: row.actual_cost, planRevision: row.plan_revision,
         reviewedPlanRevision: row.reviewed_plan_revision,
         sourceJob: row.source_job, updatedAt: row.updated_at, order: row.order_id ? { id: row.order_id, status: row.order_status,
             item: row.order_item, quantity: row.order_quantity, assignee: row.order_assignee, assignedTo: row.order_assigned_to,
             batches: JSON.parse(row.order_batches), actual: JSON.parse(row.order_actual), reserved: JSON.parse(row.order_reserved),
-            revision: row.order_revision, due: row.order_due } : null }));
+            custody: { produced: row.produced, assigned: row.assigned, awaitingPickup: row.awaiting_pickup, inTransit: row.in_transit,
+                delivered: row.delivered, received: row.received, accepted: row.accepted, disputed: row.disputed,
+                fulfilled: row.custody_fulfilled, complete: Boolean(row.fulfilled_order) },
+            requester: row.order_requester, estimate: JSON.parse(row.order_estimate),
+            statusAtCancellation: row.order_status_at_cancellation, revision: row.order_revision, due: row.order_due } : null }));
 }
 
 export function actualStatus(task) {
     if (!task.order) return task.status;
-    if (task.order.status === "COMPLETE") return "completed";
+    if (task.order.status === "COMPLETE") return task.order.custody.complete ? "completed" : "awaiting_receipt";
     if (task.order.status === "CANCELLED") return "cancelled";
     if (["REQUESTED", "APPROVED"].includes(task.order.status)) return "ready";
     return "in_progress";

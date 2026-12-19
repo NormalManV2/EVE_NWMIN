@@ -40,6 +40,7 @@ class IndustryToolsTest {
                     default -> throw new IllegalArgumentException(exchange.getRequestURI().getPath());
                 };
                 byte[] body = data.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
                 exchange.sendResponseHeaders(200, body.length);
                 exchange.getResponseBody().write(body);
             }

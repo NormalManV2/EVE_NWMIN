@@ -76,23 +76,32 @@ export function describeJob(parent,o) {
     if (plan.estimate || o.actual) describeCosts(parent, plan.estimate, o.actual);
 }
 
+function cents(value) {
+    const [units, fraction = ""] = (value ?? "0").split(".");
+    return BigInt(units) * 100n + BigInt(fraction.padEnd(2, "0"));
+}
+
+const separator = new Intl.NumberFormat().formatToParts(1.1).find(part => part.type === "decimal").value;
+function isk(value) {
+    const magnitude = value < 0n ? -value : value;
+    return `${value < 0n ? "−" : ""}${(magnitude / 100n).toLocaleString()}${separator}${String(magnitude % 100n).padStart(2, "0")} ISK`;
+}
+
 function describeCosts(parent, estimate, actual) {
-    const cents = value => Math.round(Number(value ?? 0) * 100);
-    const isk = value => (value / 100).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " ISK";
     const compare = (title, planned, recorded) => {
         const pieces = [title];
         if (estimate) pieces.push("estimated " + isk(planned));
-        if (actual) pieces.push("actual " + isk(recorded));
+        if (actual) pieces.push("recorded " + isk(recorded));
         if (estimate && actual) pieces.push("difference " + isk(recorded - planned));
         line(parent, pieces.join(" · "));
     };
     if (!estimate) line(parent, "No original estimate recorded.");
-    let plannedProfit = 0;
-    let actualProfit = 0;
+    let plannedProfit = 0n;
+    let actualProfit = 0n;
     for (const key of costFields) {
         const planned = cents(estimate?.[key]);
         const recorded = cents(actual?.[key]);
-        const sign = key === "Sale proceeds" ? 1 : -1;
+        const sign = key === "Sale proceeds" ? 1n : -1n;
         plannedProfit += sign * planned;
         actualProfit += sign * recorded;
         compare(key, planned, recorded);
@@ -105,7 +114,7 @@ export function setupAccounting(api,refresh,getMember){
     form.elements.kind.onchange=typeFields;
     costInputs(el("estimate"));
     costInputs(el("actualFields"));
-    let counts=[],current;
+    let counts=[],current, pendingRequest;
     async function loadStock(){
         counts=await api("stock");
         el("balances").replaceChildren();
@@ -137,36 +146,89 @@ export function setupAccounting(api,refresh,getMember){
         list.replaceChildren();
         try{
             const entries=await api("stock/history");
-            for(const entry of entries)line(list,`${entry.item} · ${entry.previous} → ${entry.quantity} · ${entry.actor} · ${entry.reason} · ${entry.at}`);
+            for(const entry of entries)line(list,`#${entry.sequence} · ${entry.item} · ${entry.previous} → ${entry.quantity} · ${entry.actor} · ${entry.reason} · ${entry.at}`);
             if(!entries.length)line(list,"No adjustments recorded.");
         }catch(error){line(list,error.message);}
     };
     el("actualForm").onsubmit=async e=>{
         e.preventDefault();
         try{
-            await api("orders/"+current.id,{revision:current.revision,operation:"actual",costs:readCosts(e.currentTarget)});
+            if (!costFields.some(field => e.currentTarget.elements[field].value !== "")) {
+                throw new Error("Enter an expenditure amount or an explicit zero.");
+            }
+            const payload = { revision: current.revision, operation: "actual", costs: readCosts(e.currentTarget),
+                reason: e.currentTarget.elements.reason.value.trim() };
+            const key = JSON.stringify(payload);
+            if (pendingRequest?.key !== key) pendingRequest = { key, id: crypto.randomUUID() };
+            await api("orders/"+current.id,{...payload, requestId: pendingRequest.id});
             el("ledger").close();
             await refresh();
         }catch(error){el("actualForm").querySelector("[role=alert]").textContent=error.message;}
     };
-    return (order,actions)=>{
-        if(!getMember().manager && getMember().pilot!==order.requester)return;
-        const reserve=["REQUESTED","APPROVED","PRODUCTION","BATCHES"].includes(order.status) && Object.keys(order.plan?.materials??{}).length;
-        if(!reserve && order.status!=="COMPLETE")return;
-        const button=document.createElement("button");
-        button.textContent=reserve?"Reserve available stock":"Record actual costs";
-        actions.append(button);
-        button.onclick=async()=>{
-            if(!reserve){
-                current=order;
-                for(const key of costFields) el("actualForm").elements[key].value=order.actual?.[key]??"";
-                el("actualForm").querySelector("[role=alert]").textContent="";
-                el("ledger").showModal();
-                return;
+    async function showHistory(before) {
+        const list = el("expenditureHistory").querySelector("div");
+        const order = current;
+        try {
+            const page = await api(`orders/${order.id}/expenditure${before ? `?before=${before}` : ""}`);
+            if (order !== current) return;
+            if (!before) list.replaceChildren();
+            if (!page.items.length) line(list, "No audited expenditure events are recorded for this order.");
+            for (const record of page.items) {
+                line(list, `${record.classification === "corrected" ? "Corrected" : "Recorded"} by ${record.name} · ${record.at}`);
+                if (record.reason) line(list, record.reason);
+                for (const field of costFields) {
+                    const previous = record.previous?.[field];
+                    const resulting = record.resulting[field];
+                    if (previous !== undefined && cents(previous) === cents(resulting)) continue;
+                    line(list, `${field} · ${previous === undefined ? "" : `${isk(cents(previous))} → `}${isk(cents(resulting))}`);
+                }
             }
-            try{await api("orders/"+order.id,{revision:order.revision,operation:"reserve"});await refresh();}
-            catch(error){el("detail").querySelector("[role=alert]").textContent=error.message;}
-        };
+            if (page.nextBefore) {
+                const more = document.createElement("button");
+                more.textContent = "Older changes";
+                more.onclick = () => { more.remove(); return showHistory(page.nextBefore); };
+                list.append(more);
+            }
+        } catch (error) {
+            if (order === current) line(list, error.message);
+        }
+    }
+    el("expenditureHistory").ontoggle = () => {
+        if (el("expenditureHistory").open) void showHistory();
+    };
+    return (order,actions)=>{
+        const member = getMember();
+        const reserve = (member.manager || member.pilot === order.requester) &&
+            ["REQUESTED","APPROVED","PRODUCTION","BATCHES"].includes(order.status) && Object.keys(order.plan?.materials??{}).length;
+        if (order.canViewFinances) {
+            const accounting = document.createElement("button");
+            accounting.textContent = order.canRecordExpenditure ? order.actual ? "Correct expenditure" : "Record expenditure" : "Expenditure history";
+            actions.append(accounting);
+            accounting.onclick = () => {
+                current=order;
+                pendingRequest = null;
+                const form = el("actualForm");
+                form.reset();
+                form.hidden = !order.canRecordExpenditure;
+                form.elements.reason.required = Boolean(order.actual) || order.status !== "COMPLETE";
+                for (const key of costFields) form.elements[key].value = order.actual?.[key] ?? "";
+                form.querySelector("[role=alert]").textContent = "";
+                const history = el("expenditureHistory");
+                history.querySelector("div").replaceChildren();
+                if (history.open && !order.canRecordExpenditure) void showHistory();
+                history.open = !order.canRecordExpenditure;
+                el("ledger").showModal();
+            };
+        }
+        if (reserve) {
+            const button = document.createElement("button");
+            button.textContent = "Reserve available stock";
+            actions.append(button);
+            button.onclick = async () => {
+                try { await api("orders/"+order.id,{revision:order.revision,operation:"reserve"}); await refresh(); }
+                catch (error) { el("detail").querySelector("[role=alert]").textContent=error.message; }
+            };
+        }
     };
 }
 

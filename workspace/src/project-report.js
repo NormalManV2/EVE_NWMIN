@@ -4,9 +4,11 @@ import { productionData } from "./production-data.js";
 import { actions, readPlan } from "./projects.js";
 import { blockedBy } from "./project-tasks.js";
 import { actualStatus, closed, editor, key, taskCategories, tasksFor, unpackProject } from "./project-store.js";
+import { eligibilityReason, industrialJobReferences, industrialReady, productionUnassigned } from "./industrial-eligibility.js";
+import { budgetProjection, projectCommitments } from "./project-budget.js";
+import { canViewProjectFinances } from "./financial-access.js";
 
-const resourceTasks = new Set(["mining", "refining", "planetary", "procurement", "hauling"]);
-const orderFinishedProduction = new Set(["READY", "TRANSIT", "DELIVERED", "COMPLETE"]);
+const resourceTasks = new Set(["mining", "planetary", "procurement"]);
 const asMoney = value => value === null ? null : formatDecimal(value);
 export const recordedISK = value => {
     const [whole, fraction = ""] = value.replace(/^-/, "").split(".");
@@ -18,15 +20,8 @@ const sum = (total, quantity) => {
     return total + quantity;
 };
 
-function fulfilled(task) {
-    if (!task.order) return task.completedQuantity;
-    if (task.order.status === "COMPLETE") return task.quantity;
-    if (task.category === "manufacturing" || task.category === "reaction") {
-        if (orderFinishedProduction.has(task.order.status)) return task.quantity;
-        if (task.order.status === "BATCHES" || task.order.status === "CANCELLED") return Math.min(task.quantity,
-            task.order.batches.reduce((total, batch) => total + (batch.done ? batch.quantity : 0), 0));
-    }
-    return 0;
+function produced(task) {
+    return task.order ? task.order.custody.produced ?? 0 : task.completedQuantity;
 }
 
 export function orderCost(actual) {
@@ -41,7 +36,8 @@ function presentTasks(tasks, now) {
         const blockers = ["completed", "cancelled"].includes(actual) ? [] : blockedBy(task, byId);
         const actualCost = task.order ? asMoney(orderCost(task.order.actual)) : task.actualCost;
         const outdated = task.due !== null && task.due < now && !["completed", "cancelled"].includes(actual);
-        return { ...task, status: actual, progressStatus: blockers.length ? "blocked" : actual, completedQuantity: fulfilled(task),
+        return { ...task, status: actual, progressStatus: blockers.length ? "blocked" : actual, completedQuantity: produced(task),
+            fulfillmentQuantity: task.order ? Math.min(task.quantity, task.order.custody.fulfilled) : task.completedQuantity,
             actualCost, costSource: actualCost === null ? null : task.order ? "work_order" : "manual", blockers, overdue: outdated,
             assignee: task.order ? task.order.assignee : task.assignee };
     });
@@ -49,7 +45,7 @@ function presentTasks(tasks, now) {
 
 function groupProgress(tasks) {
     const included = tasks.filter(task => task.status !== "cancelled");
-    const filled = included.reduce((total, task) => total + halfUp(BigInt(task.completedQuantity) * 10000n, BigInt(task.quantity)), 0n);
+    const filled = included.reduce((total, task) => total + halfUp(BigInt(task.fulfillmentQuantity) * 10000n, BigInt(task.quantity)), 0n);
     return { total: included.length, completed: included.filter(task => task.status === "completed").length,
         percent: included.length ? Number(halfUp(filled, BigInt(included.length))) / 100 : null };
 }
@@ -61,11 +57,11 @@ function taskProgress(tasks) {
     return { overall: groupProgress(leaves), categories: Object.fromEntries(taskCategories.map(category =>
         [category, groupProgress(leaves.filter(task => task.category === category))])),
         acquisition: groupProgress(leaves.filter(task => resourceTasks.has(task.category))), remaining: open.length,
-        blocked: open.filter(task => task.blockers.length).length, overdue: open.filter(task => task.overdue).length,
+        blocked: open.filter(task => task.progressStatus === "blocked").length, overdue: open.filter(task => task.overdue).length,
         cancelled: tasks.filter(task => task.status === "cancelled").length };
 }
 
-function expenditure(project, tasks, expenses, snapshot) {
+function expenditure(project, tasks, expenses, snapshot, commitments = []) {
     let manual = 0n;
     let linked = 0n;
     const breakdown = new Map();
@@ -78,21 +74,19 @@ function expenditure(project, tasks, expenses, snapshot) {
     for (const expense of expenses) if (!expense.voided_at) record(expense.category, signed(expense.amount), "manual");
     const actual = manual + linked;
     const budget = project.approval ? signed(project.approval.budget) : null;
-    const estimate = project.current_estimate === null ? null : signed(project.current_estimate);
-    const missingActual = tasks.filter(task => task.status === "completed" && task.actualCost === null).length;
-    const open = tasks.filter(task => !["completed", "cancelled"].includes(task.status));
-    const fullTaskBasis = open.length && open.every(task => task.estimate !== null && task.estimateBasis !== "installation");
-    const outstanding = fullTaskBasis ? open.reduce((total, task) => total + halfUp(signed(task.estimate) *
-        BigInt(task.quantity - task.completedQuantity), BigInt(task.quantity)), 0n) : estimate === null ? null : estimate > actual ? estimate - actual : 0n;
-    const projected = outstanding === null || missingActual ? null : actual + outstanding;
+    const projection = budgetProjection(project, tasks, commitments, actual, orderCost);
+    const projected = projection.projected === null ? null : signed(projection.projected);
     const projectedProceeds = snapshot?.costs?.netSaleProceeds ?? null;
     return { originalEstimate: project.original_estimate, revisedEstimate: project.current_estimate, approvedBudget: asMoney(budget),
         actualRecorded: asMoney(actual), manualRecorded: asMoney(manual), workOrderRecorded: asMoney(linked), verifiedWallet: null,
         remainingBudget: asMoney(budget === null ? null : budget - actual),
         utilizationPercent: budget > 0n ? formatDecimal(halfUp(actual * 100n * SCALE, budget)) : null,
-        estimatedOutstanding: asMoney(outstanding), outstandingBasis: fullTaskBasis ? "remaining task estimates" : "unspent project estimate",
-        budgetVariance: asMoney(budget === null || projected === null ? null : projected - budget),
-        missingActual, projectedTotal: asMoney(projected), estimatedProjectValue: snapshot?.costs?.grossSaleProceeds ?? null,
+        estimatedOutstanding: projection.outstanding, outstandingBasis: "known remaining commitments and forecast",
+        budgetVariance: projection.variance, overBudget: projection.over, unknownCommitments: projection.unknownCommitments,
+        approvedUnconverted: projection.approvedUnconverted, openConverted: projection.openConverted,
+        uncommittedForecast: projection.uncommittedForecast, uncommittedBudget: projection.remaining,
+        knownExposure: projection.knownExposure, missingActual: projection.missingActual, projectedTotal: projection.projected,
+        estimatedProjectValue: snapshot?.costs?.grossSaleProceeds ?? null,
         plannedProfit: snapshot?.costs?.profit ?? null, projectedProfit: asMoney(projectedProceeds === null || projected === null ||
             snapshot?.costs?.profit == null ? null : signed(projectedProceeds) - projected),
         breakdown: [...breakdown].map(([category, amount]) => ({ category, amount: asMoney(amount) })) };
@@ -111,7 +105,7 @@ async function resourceReport(db, project, snapshot, tasks) {
         sum(CASE WHEN status='consumed' THEN quantity ELSE 0 END) AS consumed
         FROM resource_allocations WHERE corporation=? AND project_id=? AND kind='stock' GROUP BY type_id`).bind(...key(project)).all();
     const { results: legacyUsed } = await db.prepare(`SELECT type_id AS typeId,sum(quantity) AS consumed FROM project_legacy_commitments
-        WHERE corporation=? AND project_id=? AND status='COMPLETE' GROUP BY type_id`).bind(...key(project)).all();
+        WHERE corporation=? AND project_id=? AND status IN ('COMPLETE','CANCELLED') GROUP BY type_id`).bind(...key(project)).all();
     const holds = new Map(projectHolds.map(row => [row.typeId, row]));
     const used = new Map(legacyUsed.map(row => [row.typeId, row.consumed]));
     const labels = [...new Set([...stockRows.map(row => row.item), ...reservations.map(([name]) => name)].map(name => name.trim().toLowerCase()))];
@@ -141,16 +135,16 @@ async function resourceReport(db, project, snapshot, tasks) {
         balance.confirmed = sum(balance.confirmed, quantity);
     }
     for (const task of tasks) {
-        if (task.typeId === null || !task.creditsResource) continue;
+        if (task.typeId === null || !task.creditsResource || ["hauling", "refining"].includes(task.category)) continue;
         const balance = getBalance(task.typeId);
-        if (!task.order || task.order.status === "COMPLETE") {
+        if (!task.order) {
             balance.acquired = sum(balance.acquired, task.completedQuantity);
             if (!task.order && task.status === "completed") for (const output of task.outputs ?? []) if (output.typeId !== task.typeId) {
                 const coProduct = getBalance(output.typeId);
                 coProduct.acquired = sum(coProduct.acquired, output.quantity);
             }
         }
-        else if (!["CANCELLED", "REQUESTED"].includes(task.order.status)) balance.incoming = sum(balance.incoming, task.quantity);
+        else if (!["CANCELLED", "REQUESTED"].includes(task.order.status)) balance.incoming = sum(balance.incoming, Math.max(0, task.quantity - task.fulfillmentQuantity));
     }
     const items = requirements.map(row => {
         const balance = getBalance(row.typeId);
@@ -209,23 +203,27 @@ export async function listProjects(db, member, { offset, status }) {
         .bind(member.corporation, status, status, offset).all();
     const page = results.slice(0, 20).map(unpackProject);
     const ids = page.map(project => project.id);
-    const [tasks, expenses] = await Promise.all([tasksFor(db, member.corporation, ids), readExpenses(db, member.corporation, ids)]);
+    const [tasks, expenses, commitments] = await Promise.all([tasksFor(db, member.corporation, ids),
+        readExpenses(db, member.corporation, ids), projectCommitments(db, member.corporation, ids)]);
     const now = new Date().toISOString();
     return { canManage: member.manager, nextOffset: results.length > 20 ? offset + 20 : null, items: page.map(project => {
         const own = presentTasks(tasks.filter(task => task.projectId === project.id), now);
-        return projectSummary(project, member, taskProgress(own), expenditure(project, own, expenses.filter(row => row.project_id === project.id)));
+        return projectSummary(project, member, taskProgress(own), expenditure(project, own,
+            expenses.filter(row => row.project_id === project.id), null, commitments.get(project.id)));
     }) };
 }
 
 export async function commandProjectReports(db, member, projects, now) {
     const ids = projects.map(project => project.id);
-    const [tasks, expenses, plans] = await Promise.all([tasksFor(db, member.corporation, ids, { reservations: false }),
-        member.manager ? readExpenses(db, member.corporation, ids) : [],
+    const financeIds = projects.filter(project => canViewProjectFinances(member, project.manager)).map(project => project.id);
+    const [tasks, expenses, plans, commitments] = await Promise.all([tasksFor(db, member.corporation, ids, { reservations: false }),
+        financeIds.length ? readExpenses(db, member.corporation, financeIds) : [],
         db.prepare(`SELECT p.id, json_extract(s.snapshot,'$.costs.netSaleProceeds') AS netSaleProceeds,
             json_extract(s.snapshot,'$.costs.profit') AS profit, json_array_length(s.snapshot,'$.jobs') AS jobs
             FROM json_each(?) ids CROSS JOIN corporate_projects p ON p.corporation=? AND p.id=ids.value
             LEFT JOIN project_plans s ON s.corporation=p.corporation AND s.project_id=p.id AND s.version=p.plan_revision`)
-            .bind(JSON.stringify(ids), member.corporation).all()]);
+            .bind(JSON.stringify(ids), member.corporation).all(),
+        financeIds.length ? projectCommitments(db, member.corporation, financeIds) : new Map()]);
     const group = (rows, select) => {
         const groups = new Map();
         for (const row of rows) {
@@ -242,7 +240,8 @@ export async function commandProjectReports(db, member, projects, now) {
         const own = presentTasks(byProject.get(project.id) ?? [], now);
         const estimate = estimates.get(project.id);
         const progress = taskProgress(own);
-        const financial = member.manager ? expenditure(project, own, expensesByProject.get(project.id) ?? [], { costs: estimate }) : null;
+        const financial = canViewProjectFinances(member, project.manager) ?
+            expenditure(project, own, expensesByProject.get(project.id) ?? [], { costs: estimate }, commitments.get(project.id)) : null;
         return { id: project.id, name: project.profile.name, category: project.profile.category, status: project.status, due: project.profile.due,
             manager: project.manager_name, progress, financial, plannedJobs: estimate?.jobs ?? null,
             activeOrders: own.filter(task => task.order && !["COMPLETE", "CANCELLED"].includes(task.order.status)).length,
@@ -257,6 +256,16 @@ async function readExpenses(db, corporation, ids) {
     return results;
 }
 
+export async function projectBudgetBasis(db, project) {
+    const ids = [project.id];
+    const [tasks, expenses, commitments] = await Promise.all([
+        tasksFor(db, project.corporation, ids, { reservations: false }),
+        readExpenses(db, project.corporation, ids), projectCommitments(db, project.corporation, ids)
+    ]);
+    const orders = tasks.flatMap(task => task.order ? [{ id: task.order.id, revision: task.order.revision }] : []);
+    return { finances: expenditure(project, presentTasks(tasks, new Date().toISOString()), expenses, null, commitments.get(project.id)), orders };
+}
+
 export async function activityFor(db, project, before, taskId) {
     const { results } = await db.prepare(`SELECT revision,actor,actor_name AS name,occurred_at AS at,kind,data FROM project_activity
         WHERE corporation=? AND project_id=? AND revision<? AND (? IS NULL OR json_extract(data,'$.taskId')=?)
@@ -266,24 +275,44 @@ export async function activityFor(db, project, before, taskId) {
 
 export async function projectDetails(db, project, member) {
     const candidateVersion = project.latest_plan === project.plan_revision ? null : project.latest_plan;
-    const [tasks, expenses, plan, candidate, versions, activity, priorApproval] = await Promise.all([
+    const [tasks, expenses, plan, candidate, versions, activity, priorApproval, closure, references, dispatch, commitments] = await Promise.all([
         tasksFor(db, project.corporation, [project.id]), readExpenses(db, project.corporation, [project.id]),
         project.plan_revision === null ? null : readPlan(db, project, project.plan_revision),
         candidateVersion === null ? null : readPlan(db, project, candidateVersion),
         db.prepare(`SELECT version,estimate,release,author,created_at AS createdAt FROM project_plans WHERE corporation=? AND project_id=?
             ORDER BY version DESC LIMIT 100`).bind(...key(project)).all(), activityFor(db, project, Number.MAX_SAFE_INTEGER, null),
         db.prepare(`SELECT json_extract(data,'$.approval') AS approval FROM project_activity WHERE corporation=? AND project_id=?
-            AND kind='status_changed' AND json_extract(data,'$.to')='approved' ORDER BY revision DESC LIMIT 1`).bind(...key(project)).first()
+            AND kind='status_changed' AND json_extract(data,'$.to')='approved' ORDER BY revision DESC LIMIT 1`).bind(...key(project)).first(),
+        closed(project.status) ? db.prepare(`SELECT data->'completion' AS completion FROM project_activity
+            WHERE corporation=? AND project_id=? AND kind='status_changed' AND data->>'to'='completed'
+            ORDER BY revision DESC LIMIT 1`).bind(...key(project)).first() : null,
+        project.plan_revision === null ? null : industrialJobReferences(db, ...key(project)),
+        project.plan_revision === null ? null : db.prepare(`SELECT o.id,i.blocker,${industrialReady("o")} AS eligible
+            FROM industrial_order_policy i JOIN orders o ON o.corporation=i.corporation AND o.id=i.order_id
+            WHERE i.corporation=? AND i.project_id=? AND ${productionUnassigned("o")}`).bind(...key(project)).all(),
+        projectCommitments(db, project.corporation, [project.id])
     ]);
     const now = new Date().toISOString();
     const progress = presentTasks(tasks, now);
+    const assigned = new Map(dispatch?.results.map(row => [row.id, row]));
+    for (const task of progress) if (task.sourceJob && !["completed", "cancelled"].includes(task.status)) {
+        const row = assigned.get(task.order?.id);
+        const current = task.planRevision === project.plan_revision && project.approval?.planRevision === project.plan_revision;
+        const blueprintReady = Boolean(current && references?.holds.some(hold => hold.jobId === task.sourceJob &&
+            hold.taskId === task.id && hold.orderId === (task.order?.id ?? null)));
+        const code = row?.blocker ?? (row && !row.eligible ? "producer_capacity" : null);
+        task.industrial = { blueprintReady, assignment: row ? { eligible: Boolean(row.eligible),
+            blockers: code ? [eligibilityReason(code)] : [] } : null };
+        if (code) task.progressStatus = "blocked";
+    }
     const schedule = plan?.snapshot.schedule;
     const projectedSeconds = schedule?.projectedDurationSeconds ?? null;
     const forecast = projectedSeconds === null ? null : Date.parse(schedule.asOf) + 1000 * projectedSeconds;
-    return { ...projectSummary(project, member, taskProgress(progress), expenditure(project, progress, expenses, plan?.snapshot)),
+    return { ...projectSummary(project, member, taskProgress(progress), expenditure(project, progress, expenses, plan?.snapshot, commitments.get(project.id))),
         targets: plan ? [plan.snapshot.target] : project.profile.targets, tasks: progress, expenses, plan, candidate: candidate ?
             { version: candidate.version, release: candidate.release, estimate: candidate.estimate, comparison: comparison(plan, candidate) } : null,
         versions: versions.results, activity, lastApproval: priorApproval ? JSON.parse(priorApproval.approval) : null,
+        completion: closure ? JSON.parse(closure.completion) : null,
         resources: await resourceReport(db, project, plan?.snapshot, progress),
         forecast: { asOf: schedule?.asOf ?? null, projectedSeconds, criticalPathSeconds: schedule?.criticalPathSeconds ?? null,
             modeledCompletion: Number.isFinite(forecast) && Math.abs(forecast) < 8640000000000000 ? new Date(forecast).toISOString() : null,

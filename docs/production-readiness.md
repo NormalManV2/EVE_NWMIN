@@ -1,5 +1,7 @@
 # WINTERCORE industrial MVP readiness review
 
+**Release held.** Nineteen audit findings have local verification through migration `0019`. WC-19 passed hosted Windows CI on the frozen revision. The verified CI MSI is ready for the disposable Windows installation matrix. Hosted staging, PERF-02, recovery and publication approval remain open. The baseline review below is historical. [Independent audit remediation](independent-audit-remediation.md)
+
 **CONDITIONALLY READY FOR STAGING.** Baseline `5de83c5`. No confirmed Critical defect remains open. The unresolved High item is measurement against the actual Cloudflare execution budget. Acceptance also requires isolated infrastructure, live EVE SSO, and a database recovery rehearsal. This review used local systems and simulated external failures.
 
 ## Findings register
@@ -68,3 +70,29 @@ The staging Worker, custom domain and D1 database were provisioned before Indust
 Beta acceptance opened PR #3 with head `2d9191e41c75b5fb8333c71705da964465329dc9`. Verify WINTERCORE passed on generated merge commit `e8eef04c597e6f57d337bb97e0891bc9894175b7`, whose tree matches the MSI source. The frozen MSI checksum was verified. Fresh install, upgrade, uninstall and hosted pairing are pending in an isolated Windows VM. Cloudflare account capacity and live deployment state still require an authenticated read-only check. [Verification PR](https://github.com/NormalManV2/EVE_NWMIN/pull/3) · [Candidate CI run](https://github.com/NormalManV2/EVE_NWMIN/actions/runs/49953031878)
 
 The operator confirmed Workers Free. After verifying D1 quota headroom, the approved staging migrations applied through `0013` and passed read-only integrity and trigger checks. The pinned SDE exceeds one Free daily write allowance and awaits approval for a multi-window import. Production deployment metadata and the migration ledger were verified by reads only. [Staging acceptance](staging-acceptance.md)
+
+### Output custody readiness
+
+The local remediation includes migration 0018 and manager-authorized custody. Historical orders and stock balances require no backfill. Use the order's receipt history to verify the catalog item, accepted quantity, adjustment ID, receiving member and any correction. The local Rifter-to-Wolf acceptance verified stock conservation, downstream reservations, spend recording and project closure. A local D1 race rejected an over-receipt. Private Opera verified receiving, reversal, member access, historical reconciliation, all seven linking and conversion paths, and the Wolf reservation and completion gate. Hosted acceptance remains a production release gate. [Group D custody evidence](independent-audit-remediation.md#group-d-custody-checkpoint)
+
+### Scalability and desktop readiness
+
+The application remediation checkpoint verified 18 findings locally. Migration 0019 adds a bounded order change feed and preserves the legacy board endpoint. The browser verified historical search, incremental creation and cancellation, receipt updates, restricted finance visibility and recovery after a loopback outage. Desktop checks included paired operation, controlled malformed responses, Swing responsiveness and mock ESI failures. PERF-02 remains open for hosted measurement. [Scalability and reliability evidence](independent-audit-remediation.md#application-scalability-and-desktop-reliability)
+
+## Release engineering checkpoint
+
+WC-18 is verified locally. The new tooling preserves the existing staging import checkpoint and isolates catalog activation from quota-limited batches. The full pinned SDE, interruption recovery and exact record verification passed locally. Recheck authenticated account-wide quota and database identity before authorized hosted work.
+
+WC-19 has a rebuilt local Windows x64 MSI with validated metadata, administrative extraction, and an exercised bundled runtime. The hosted Windows workflow and interactive fresh install, supported upgrade, data retention, uninstall and reinstall remain pending. The current MSI is unsigned. Freeze the reviewed source before starting these gates. Archived CI and the earlier MSI apply to the earlier source revision.
+
+The production release remains held for hosted staging OAuth and pairing, migration and catalog acceptance, PERF-02, recovery rehearsal, Windows acceptance and explicit approval. [Release engineering evidence](independent-audit-remediation.md#release-engineering-and-deployment-reliability) · [Release gates](release-checklist.md#release-engineering-checkpoint)
+
+### Freeze and staging preflight
+
+The local candidate matched the 72-workspace and 36-Java baseline with zero failures or skips, on migration 0019 and SDE build 3844434. Hosted Windows run 50183016032 passed all 36 Java tests and produced the independently verified MSI from the exact frozen SHA. The disposable VM handoff contains both installers and checksums, a synthetic mining database, preferences and instructions. Installation acceptance is outstanding.
+
+The exact conflicting route was removed and anonymous traffic was attributed to both intended Workers without changing their Custom Domains or D1 bindings. Hosted staging remains at migration 0013 with 30,000 inactive pinned types. The post-reset rolling D1 counters still exceeded the first-range write prerequisite. Manual rotation and replacement of the exposed staging OAuth credential remain pending. [Isolation and containment evidence](staging-acceptance.md#staging-isolation-and-containment-checkpoint)
+
+### OAuth compatibility resolution
+
+The replacement staging OAuth registration is active, and one operator sign-in succeeded on staging version 9 after enabling `fetch_redirect_error`. A read-only aggregate session check corroborated that result. The successor source carries the flag and requests no scopes for ordinary sign-in. Hosted OPS-02 remains open for role, financial authorization, expiration and logout, desktop pairing, optional skill import, and the candidate on its migration 0019 schema. The readiness decision still requires SDE completion and activation, hosted industrial acceptance, PERF-02, recovery rehearsal, Windows acceptance and explicit publication approval. [Hosted evidence and role matrix](staging-acceptance.md#version-9-hosted-sign-in-and-successor-acceptance)

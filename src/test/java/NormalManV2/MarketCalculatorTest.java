@@ -43,7 +43,8 @@ class MarketCalculatorTest {
                             : "[" + orderJson(3, Hub.JITA.station, false, 3, 1, "4") + "]";
                 }
                 byte[] data = body.getBytes(StandardCharsets.UTF_8);
-                exchange.sendResponseHeaders(200, data.length);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, data.length);
                 exchange.getResponseBody().write(data);
             }
         });
@@ -69,7 +70,8 @@ class MarketCalculatorTest {
         server.createContext("/markets", exchange -> {
             try (exchange) {
                 exchange.getResponseHeaders().set("X-Pages", "0");
-                exchange.sendResponseHeaders(200, 2);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, 2);
                 exchange.getResponseBody().write("[]".getBytes(StandardCharsets.UTF_8));
             }
         });

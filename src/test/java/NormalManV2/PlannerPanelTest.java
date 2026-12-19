@@ -50,12 +50,14 @@ class PlannerPanelTest {
                         {"inventory_types":[{"id":34,"name":"Tritanium"}]}
                         """;
                 case "/markets/10000043/orders" -> """
-                        [{"order_id":1,"location_id":60008494,"is_buy_order":false,"volume_remain":3,"price":2}]
+                        [{"order_id":1,"location_id":60008494,"is_buy_order":false,"volume_remain":3,"min_volume":1,"price":2}]
                         """;
                 default -> "[]";
             };
             try (exchange) {
                 byte[] body = response.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.getResponseHeaders().set("X-Pages", "1");
                 exchange.sendResponseHeaders(200, body.length);
                 exchange.getResponseBody().write(body);
             }
